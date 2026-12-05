@@ -6,9 +6,68 @@ use crate::ffi;
 use crate::state::{Item, Mode};
 use crate::util;
 use objc2::rc::Retained;
-use objc2::{msg_send, ClassType};
+use objc2::{msg_send, ClassType, MainThreadMarker};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AppIdentity {
+    Bundle(String),
+    Process(i32),
+}
+
+/// Main-thread-resolved application membership. Contains only Rust data so
+/// background collection never needs to access NSRunningApplication/AppKit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppScope {
+    identity: AppIdentity,
+    pids: Vec<i32>,
+}
+
+impl AppScope {
+    pub fn for_pid(pid: i32, mtm: MainThreadMarker) -> Option<Self> {
+        if pid <= 0 {
+            return None;
+        }
+        let bundle = running_app(pid)
+            .and_then(|app| app.bundleIdentifier())
+            .map(|id| id.to_string())
+            .filter(|id| !id.is_empty());
+        let identity = bundle
+            .map(AppIdentity::Bundle)
+            .unwrap_or(AppIdentity::Process(pid));
+        let mut scope = Self { identity, pids: Vec::new() };
+        scope.refresh(mtm);
+        // Keep the focused process even if LaunchServices is still catching up.
+        scope.pids.push(pid);
+        scope.pids.sort_unstable();
+        scope.pids.dedup();
+        Some(scope)
+    }
+
+    /// Refresh membership without changing the application selected at show
+    /// time, even if winflow is now frontmost or the original process exited.
+    pub fn refresh(&mut self, _mtm: MainThreadMarker) {
+        self.pids = match &self.identity {
+            AppIdentity::Bundle(bundle) => {
+                let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                    &util::ns_string(bundle),
+                );
+                apps.iter()
+                    .map(|app| app.processIdentifier())
+                    .filter(|pid| *pid > 0)
+                    .collect()
+            }
+            AppIdentity::Process(pid) => vec![*pid],
+        };
+        self.pids.sort_unstable();
+        self.pids.dedup();
+    }
+
+    fn contains(&self, pid: i32) -> bool {
+        self.pids.binary_search(&pid).is_ok()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FocusSnapshot {
@@ -180,25 +239,13 @@ fn sanitize(wins: &mut Vec<Win>, cfg: &Config) {
 
     for (i, w) in wins.iter().enumerate() {
         let empty_title = titles_available && w.title.is_empty();
-        let mut suspicious = empty_title || w.alpha < 0.98;
-        if !suspicious {
-            if let Some(group) = by_pid.get(&w.pid) {
-                for &j in group {
-                    if i == j {
-                        continue;
-                    }
-                    let o = &wins[j];
-                    let contained = o.x <= w.x + 2.0
-                        && o.y <= w.y + 2.0
-                        && o.x + o.w >= w.x + w.w - 2.0
-                        && o.y + o.h >= w.y + w.h - 2.0;
-                    if contained && (w.w * w.h) < 0.3 * (o.w * o.h) {
-                        suspicious = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let suspicious = by_pid.get(&w.pid).is_some_and(|group| group.iter().any(|&j| {
+            if i == j { return false; }
+            let o = &wins[j];
+            let contained = o.x <= w.x + 2.0 && o.y <= w.y + 2.0
+                && o.x + o.w >= w.x + w.w - 2.0 && o.y + o.h >= w.y + w.h - 2.0;
+            contained && (empty_title || w.alpha < 0.98 || w.w * w.h < 0.3 * o.w * o.h)
+        }));
         remove[i] = suspicious;
     }
     let mut remove_iter = remove.into_iter();
@@ -219,14 +266,17 @@ fn sanitize(wins: &mut Vec<Win>, cfg: &Config) {
 /// shows; exactness is not required because `collect()` runs again on every
 /// show (and its refresh captures anything missing).
 pub fn onscreen_window_ids(cfg: &Config, our_pid: u32) -> Vec<u32> {
-    let mut ids: Vec<u32> = all_windows()
+    let mut ids: Vec<u32> = onscreen_window_owners(cfg, our_pid).into_keys().collect();
+    ids.sort_unstable();
+    ids
+}
+
+pub fn onscreen_window_owners(cfg: &Config, our_pid: u32) -> HashMap<u32, i32> {
+    all_windows()
         .iter()
         .filter(|w| w.pid != our_pid as i32 && basic_ok(w, cfg))
-        .map(|w| w.id)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+        .map(|w| (w.id, w.pid))
+        .collect()
 }
 
 /// True when the window's center lies inside `b` (x, y, w, h in global CG
@@ -234,7 +284,7 @@ pub fn onscreen_window_ids(cfg: &Config, our_pid: u32) -> Vec<u32> {
 fn center_in_bounds(w: &Win, b: (f64, f64, f64, f64)) -> bool {
     let cx = w.x + w.w / 2.0;
     let cy = w.y + w.h / 2.0;
-    cx >= b.0 && cx <= b.0 + b.2 && cy >= b.1 && cy <= b.1 + b.3
+    cx >= b.0 && cx < b.0 + b.2 && cy >= b.1 && cy < b.1 + b.3
 }
 
 /// Sorted ids of the layer-0 on-screen windows on `display` (noise owners
@@ -243,13 +293,37 @@ fn center_in_bounds(w: &Win, b: (f64, f64, f64, f64)) -> bool {
 /// unavailable on modern macOS, so we fingerprint the visible window set
 /// instead.
 pub fn display_window_ids(display: (f64, f64, f64, f64)) -> Vec<u32> {
-    let mut ids: Vec<u32> = all_windows()
-        .iter()
-        .filter(|w| w.layer == 0 && !is_noise_owner(&w.owner) && center_in_bounds(w, display))
-        .map(|w| w.id)
-        .collect();
+    // Fingerprints need neither titles nor alpha; avoid allocating those strings.
+    let arr = unsafe { ffi::cg_window_list() };
+    if arr.is_null() { return Vec::new(); }
+    let mut ids = Vec::new();
+    for i in 0..unsafe { ffi::cf_array_count(arr) } {
+        let d = unsafe { ffi::cf_array_get(arr, i) } as ffi::CFDictionaryRef;
+        if d.is_null() { continue; }
+        unsafe {
+            if ffi::cf_dict_num_i32(d, ffi::kCGWindowLayer) != Some(0) { continue; }
+            let Some((x,y,w,h)) = ffi::cf_dict_bounds(d) else { continue };
+            let (cx,cy) = (x+w/2.0,y+h/2.0);
+            if cx < display.0 || cx >= display.0+display.2 || cy < display.1 || cy >= display.1+display.3 { continue; }
+            if is_noise_owner(&ffi::cf_dict_str(d, ffi::kCGWindowOwnerName).unwrap_or_default()) { continue; }
+            if let Some(id) = ffi::cf_dict_num_i32(d, ffi::kCGWindowNumber) { ids.push(id as u32); }
+        }
+    }
+    unsafe { ffi::cf_release(arr); }
     ids.sort_unstable();
     ids
+}
+
+/// List and fingerprint from one window-server snapshot.
+pub fn collect_snapshot(cfg: &Config, mode: Mode, our_pid: u32,
+    display: &(f64,f64,f64,f64), scope: Option<&AppScope>) -> (Vec<Item>, Vec<u32>) {
+    let mut wins = all_windows();
+    let mut ids: Vec<_> = wins.iter().filter(|w| w.layer == 0 && !is_noise_owner(&w.owner)
+        && center_in_bounds(w, *display)).map(|w| w.id).collect();
+    ids.sort_unstable();
+    wins.retain(|w| w.pid != our_pid as i32);
+    sanitize(&mut wins, cfg);
+    (scope_and_annotate(wins, mode, Some(display), scope, our_pid), ids)
 }
 
 /// All window ids currently managed by the window server, INCLUDING minimized
@@ -280,28 +354,26 @@ pub fn window_ids_all() -> HashSet<u32> {
 }
 
 /// Collect the item list for a mode.
-/// Returns (items, mode-2 pid).
 ///
 /// `display` is the frame (global CG coords) of the display the switcher is
 /// scoped to. Each display's current desktop is its own independent world:
 /// `CGWindowList` is on-screen-only, so once windows are limited to one
 /// display's bounds they are exactly that display's current desktop.
 ///
-/// `front_pid` is the frontmost app pid for `Mode::App`. It must be computed
-/// by the caller on the main thread when `collect` runs off-thread
-/// (NSWorkspace is AppKit and must not be touched from a background thread);
-/// `None` lets `collect` query it itself (only valid on the main thread).
+/// `app_scope` is resolved on the main thread before collecting `Mode::App`.
+/// No scope means no app windows; `Mode::Space` does not need a scope.
+/// Collection itself uses only CG/CoreFoundation and can run off-thread.
 pub fn collect(
     cfg: &Config,
     mode: Mode,
     our_pid: u32,
     display: Option<&(f64, f64, f64, f64)>,
-    front_pid: Option<i32>,
+    app_scope: Option<&AppScope>,
 ) -> Vec<Item> {
     let mut wins = all_windows();
     wins.retain(|w| w.pid != our_pid as i32);
     sanitize(&mut wins, cfg);
-    scope_and_annotate(wins, mode, display, front_pid, our_pid)
+    scope_and_annotate(wins, mode, display, app_scope, our_pid)
 }
 
 /// Post-sanitize stage of `collect`: compute per-app sibling counts, scope to
@@ -316,7 +388,7 @@ fn scope_and_annotate(
     wins: Vec<Win>,
     mode: Mode,
     display: Option<&(f64, f64, f64, f64)>,
-    front_pid: Option<i32>,
+    app_scope: Option<&AppScope>,
     our_pid: u32,
 ) -> Vec<Item> {
     let mut counts: HashMap<i32, usize> = HashMap::new();
@@ -343,15 +415,14 @@ fn scope_and_annotate(
             wins.iter().map(|w| item_from(w, counts[&w.pid])).collect()
         }
         Mode::App => {
-            // Subset of Mode::Space: only the frontmost app's windows.
-            let front = match front_pid {
-                Some(p) => p,
-                None => frontmost_pid().unwrap_or(-1),
-            };
-            if front <= 0 || front == our_pid as i32 {
-                return Vec::new();
-            }
-            wins.iter().filter(|w| w.pid == front).map(|w| item_from(w, counts[&w.pid])).collect()
+            // One application may have several processes (e.g. Coco starts
+            // each window with `open -n`). Preserve each window's real PID for
+            // activation and the per-process sibling count for AX decisions.
+            let Some(scope) = app_scope else { return Vec::new() };
+            wins.iter()
+                .filter(|w| w.pid != our_pid as i32 && scope.contains(w.pid))
+                .map(|w| item_from(w, counts[&w.pid]))
+                .collect()
         }
     }
 }
@@ -396,6 +467,7 @@ fn ax_raise_window(item: &Item) -> bool {
     if app.is_null() {
         return false;
     }
+    unsafe { ffi::AXUIElementSetMessagingTimeout(app, 0.05); }
     let mut val: ffi::CFTypeRef = std::ptr::null();
     let err =
         unsafe { ffi::AXUIElementCopyAttributeValue(app, ffi::cstr_static("AXWindows"), &mut val) };
@@ -403,6 +475,7 @@ fn ax_raise_window(item: &Item) -> bool {
         unsafe { ffi::cf_release(app) };
         return false;
     }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
     let arr = val as ffi::CFArrayRef;
     let n = unsafe { ffi::cf_array_count(arr) };
     let mut target: ffi::AXUIElementRef = std::ptr::null();
@@ -412,6 +485,7 @@ fn ax_raise_window(item: &Item) -> bool {
     // and immune to AX/CG coordinate mismatches (which otherwise confuse two
     // same-size windows of one app on different displays).
     for i in 0..n {
+        if std::time::Instant::now() >= deadline { break; }
         let el = unsafe { ffi::cf_array_get(arr, i) };
         let ax = el as ffi::AXUIElementRef;
         let mut cg_id: ffi::CGWindowID = 0;
@@ -428,8 +502,10 @@ fn ax_raise_window(item: &Item) -> bool {
     // from helper/child processes into their AXWindows list.
     if target.is_null() && !item.title.is_empty() {
         for i in 0..n {
+        if std::time::Instant::now() >= deadline { break; }
             let el = unsafe { ffi::cf_array_get(arr, i) };
             let ax = el as ffi::AXUIElementRef;
+            unsafe { ffi::AXUIElementSetMessagingTimeout(ax, 0.05); }
             if let Some(pid) = unsafe { ffi::ax_copy_pid(ax) } {
                 if pid != item.pid {
                     continue;
@@ -456,8 +532,10 @@ fn ax_raise_window(item: &Item) -> bool {
     if target.is_null() {
         let mut any_bounds: ffi::AXUIElementRef = std::ptr::null();
         for i in 0..n {
+        if std::time::Instant::now() >= deadline { break; }
             let el = unsafe { ffi::cf_array_get(arr, i) };
             let ax = el as ffi::AXUIElementRef;
+            unsafe { ffi::AXUIElementSetMessagingTimeout(ax, 0.05); }
             // If the element exposes AXPid, require it to match; otherwise
             // (attribute unavailable) accept it so existing behavior is kept.
             let pid_ok = match unsafe { ffi::ax_copy_pid(ax) } {
@@ -490,6 +568,7 @@ fn ax_raise_window(item: &Item) -> bool {
     // are process-wide and make every VSCode/Electron window surface on every
     // display. Carbon's deprecated-but-still-exported FrontWindowOnly option is
     // specifically designed to avoid that behavior.
+    if !target.is_null() { unsafe { ffi::AXUIElementSetMessagingTimeout(target, 0.05); } }
     let prefocus_ok = if !target.is_null() {
         unsafe {
             ffi::AXUIElementSetAttributeValue(app, ffi::cstr_static("AXFocusedWindow"), target)
@@ -548,7 +627,7 @@ fn ax_raise_window(item: &Item) -> bool {
 }
 
 /// Activate the app of `item`, raising the window first (AX) when possible.
-pub fn activate_item(item: &Item) {
+pub fn activate_item(item: &Item) -> bool {
     // A globally single-window app has no ambiguity about which window to
     // raise, so skip the AX round trips and activate the app directly. Apps
     // with more than one on-screen window (across all displays — e.g. one
@@ -570,7 +649,7 @@ pub fn activate_item(item: &Item) {
             if !ax_available() {
                 if let Some(app) = running_app(item.pid) {
                     unsafe {
-                        let _: bool = msg_send![&app, activateWithOptions: 3u64];
+                        return msg_send![&app, activateWithOptions: 3u64];
                     }
                 }
             }
@@ -578,15 +657,16 @@ pub fn activate_item(item: &Item) {
         // Successful multi-window activation was completed with
         // FrontWindowOnly + exact AX focus. A later process-wide activation
         // would surface same-app windows on other displays and race the target.
-        return;
+        return ax_ok;
     }
 
     // A truly single-window app has no cross-display ambiguity.
     if let Some(app) = running_app(item.pid) {
         unsafe {
-            let _: bool = msg_send![&app, activateWithOptions: 3u64];
+            return msg_send![&app, activateWithOptions: 3u64];
         }
     }
+    false
 }
 
 /// Reassert a specific multi-window target after application activation has
@@ -636,6 +716,7 @@ pub fn focus_snapshot() -> Option<FocusSnapshot> {
     if ax_available() {
         let app = unsafe { ffi::AXUIElementCreateApplication(pid) };
         if !app.is_null() {
+            unsafe { ffi::AXUIElementSetMessagingTimeout(app, 0.05); }
             let mut focused: ffi::CFTypeRef = std::ptr::null();
             let err = unsafe {
                 ffi::AXUIElementCopyAttributeValue(
@@ -715,6 +796,15 @@ mod sanitize_tests {
             alpha: 1.0,
             onscreen: true,
         }
+    }
+
+    #[test]
+    fn standalone_untitled_windows_survive_on_each_display() {
+        let mut wins=vec![win(7,1,"Title",0.0,0.0,800.0,600.0),win(7,2,"",1000.0,0.0,800.0,600.0)];
+        sanitize(&mut wins,&Config::default());
+        assert_eq!(wins.len(),2);
+        let items=scope_and_annotate(wins,Mode::Space,Some(&(1000.0,0.0,1000.0,800.0)),None,999);
+        assert_eq!(items[0].id,2); assert_eq!(items[0].n_same_pid,2);
     }
 
     #[test]
@@ -831,5 +921,51 @@ mod sanitize_tests {
         let display = (2000.0, 0.0, 1000.0, 800.0);
         let items = scope_and_annotate(wins, Mode::Space, Some(&display), None, 9999);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn app_mode_includes_instances_but_preserves_display_and_process_counts() {
+        let mut wins = vec![
+            win(10, 1, "coco", 0.0, 0.0, 800.0, 600.0),
+            win(20, 2, "coco", 0.0, 0.0, 800.0, 600.0),
+            win(20, 3, "coco", 2000.0, 0.0, 800.0, 600.0),
+            win(30, 4, "coco", 0.0, 0.0, 800.0, 600.0),
+            // Identical owner/title, but not a process of this application.
+            win(40, 5, "coco", 0.0, 0.0, 800.0, 600.0),
+            win(30, 6, "", 100.0, 100.0, 400.0, 300.0),
+        ];
+        let mut offscreen = win(30, 7, "another Space", 0.0, 0.0, 800.0, 600.0);
+        offscreen.onscreen = false;
+        wins.push(offscreen);
+        sanitize(&mut wins, &Config::default());
+        let scope = AppScope {
+            identity: AppIdentity::Bundle("app.coco.editor".into()),
+            pids: vec![10, 20, 30],
+        };
+        let display = (0.0, 0.0, 1920.0, 1080.0);
+        let items = scope_and_annotate(wins, Mode::App, Some(&display), Some(&scope), 9999);
+        assert_eq!(items.iter().map(|w| w.id).collect::<Vec<_>>(), vec![1, 2, 4]);
+        assert_eq!(items.iter().map(|w| w.pid).collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert_eq!(items.iter().map(|w| w.n_same_pid).collect::<Vec<_>>(), vec![1, 2, 1]);
+    }
+
+    #[test]
+    fn app_mode_without_bundle_keeps_only_same_pid_windows() {
+        let wins = vec![
+            win(10, 1, "editor", 0.0, 0.0, 800.0, 600.0),
+            win(10, 2, "editor", 10.0, 10.0, 800.0, 600.0),
+            win(20, 3, "editor", 20.0, 20.0, 800.0, 600.0),
+        ];
+        let scope = AppScope { identity: AppIdentity::Process(10), pids: vec![10] };
+        let items = scope_and_annotate(wins, Mode::App, None, Some(&scope), 9999);
+        assert_eq!(items.iter().map(|w| w.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn app_mode_missing_scope_or_own_process_returns_empty() {
+        let wins = vec![win(10, 1, "winflow", 0.0, 0.0, 800.0, 600.0)];
+        assert!(scope_and_annotate(wins.clone(), Mode::App, None, None, 9999).is_empty());
+        let scope = AppScope { identity: AppIdentity::Process(10), pids: vec![10] };
+        assert!(scope_and_annotate(wins, Mode::App, None, Some(&scope), 10).is_empty());
     }
 }

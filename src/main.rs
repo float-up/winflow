@@ -12,7 +12,6 @@ use winflow::state;
 use winflow::util;
 
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 fn main() {
@@ -23,7 +22,7 @@ fn main() {
     util::log("winflow started — 当前桌面窗口: ⌘Tab，当前程序窗口: ⌘` (菜单栏可退出)");
 
     let shared = Arc::new(Mutex::new(state::Core::new(cfg.wrap)));
-    let thumbs: Arc<RwLock<capture::ThumbCache>> = Arc::new(RwLock::new(HashMap::new()));
+    let thumbs = Arc::new(RwLock::new(capture::ThumbCache::new()));
 
     unsafe {
         let app = NSApplication::sharedApplication(mtm());
@@ -33,6 +32,7 @@ fn main() {
 
     overlay::init_app(cfg.clone(), shared.clone(), thumbs.clone());
     state::init_cmd_timer();
+    winflow::lifecycle::install(mtm());
     menubar::install();
     winflow::permissions::prompt_if_missing();
 
@@ -77,7 +77,7 @@ fn main() {
     );
     state::start_tap(shared.clone());
     state::start_quick_timer(shared.clone());
-    state::start_tick();
+    state::start_tick(shared.clone());
 
     unsafe {
         let app = NSApplication::sharedApplication(mtm());

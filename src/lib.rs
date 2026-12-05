@@ -5,6 +5,7 @@ pub mod capture;
 pub mod config;
 pub mod ffi;
 pub mod layout;
+pub mod lifecycle;
 pub mod menubar;
 pub mod overlay;
 pub mod permissions;

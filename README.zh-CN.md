@@ -83,6 +83,10 @@ cargo build --release
 
 开发调试：
 
+反复构建测试推荐使用 `./dev.sh test` 和 `./dev.sh run`。固定证书签名、首次授权、
+独立开发应用和桌面/休眠回归流程见 [开发测试指南](docs/testing.md)。
+ad-hoc 签名无法可靠保证修改二进制后继续复用权限。
+
 ```bash
 ./target/release/winflow --show               # 2 秒后弹一次切换器
 ./target/release/winflow --panel              # 2 秒后弹出设置面板
@@ -141,3 +145,11 @@ WINFLOW_RENDER_OUT=/tmp/out.png ./target/release/winflow --show  # 导出合成�
 
 
 详细设计约束与工程约定见 [AGENTS.md](AGENTS.md)。
+
+## 交互与预览
+
+- 面板加载期间的连续 Tab/方向键会保留，Esc 可取消待切换；`⌘⇧Tab` 支持反向唤出。
+- 多窗口使用受限高度的视口，选中项自动进入可见区域；普通窗口增删保留已有卡片位置。
+- 卡片显示应用图标，长标题保留首尾，界面不显示底部说明文字；每个窗口提供可访问性标签和按钮操作。
+- 导航选中框单独绘制；后台保持配置的截图间隔，面板打开时优先更新当前候选预览。
+- 预览在 32MiB 像素缓存内按窗口数量分配清晰度，重点候选优先高清；失败保留旧图并退避重试。

@@ -14,6 +14,10 @@ hjkl / 方向键 / 鼠标 多种切换方式。
      Chrome 窗口）。
    - 模式 2（`⌘\``，固定）：当前前台程序的窗口切换（模式 1 的子集），
      每窗口一条目。
+     同程序按 Bundle Identifier 识别，包含不同 PID 的多个实例（如 Coco）；
+     无 Bundle Identifier 时回退到 PID。主线程解析并刷新同应用 PID 集合，
+     后台只接收纯 Rust 数据；窗口激活和 `n_same_pid` 仍按真实 PID 处理。
+     叠加层刷新沿用唤起时的应用身份；快速切换缓存须匹配应用身份及 PID 集合。
    - **快捷键固定且覆盖系统**：HID 层事件 tap 必须吞掉 `⌘Tab`/`⌘\`` 的
      keydown，阻止系统切换器与系统窗口循环出现。`⌘⇧Tab` 打开模式 1
      （向后）。禁止把热键改回可配置。
@@ -54,6 +58,12 @@ hjkl / 方向键 / 鼠标 多种切换方式。
    **启动即预热**：`main()` 在启动时把当前可见窗口写入 `core.tracked`
    并置 `refresh_all`，调度线程首轮（~50ms）立即截取；叠加层未打开期间
    每 ~10s 重同步 `tracked` 到屏幕上的窗口，保证首次唤出不空白、不卡顿。
+   `tracked` 仅控制预热；离开 Space 不删除有效缩略图。像素缓存采用
+   32MiB 预算与非活跃窗口 5 分钟 TTL，优先保留当前窗口，按窗口 ID + PID
+   校验归属。失败/透明帧不覆盖旧图，独立按 200/500/1000/2000ms 重试，
+   后续最多每 5s 一次；恢复期近黑图有限重试，不能永久拒绝真实黑色窗口。
+   系统/屏幕休眠、会话非活跃暂停截图；恢复和 Space 通知使截图 epoch
+   失效，等待窗口集合稳定后刷新，不等待正常 45s 周期。旧结果禁止回写。
    间隔可在菜单栏「配置…」面板调整（1–3600s），**持久化到
    `~/Library/Application Support/winflow/settings.conf`，重启生效保持**。
 9. **多种切换输入**：Tab（下一个）/ Shift+Tab（上一个）、hjkl、方向键、
@@ -82,12 +92,21 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   - 主线程：NSApplication run loop，拥有全部 UI（panel、渲染、激活）。
   - 事件 tap 线程：全局 `CGEventTap`（HID 层），处理全部键盘逻辑，
     只修改 `Core`（Mutex 保护，不包含 AppKit 对象，因此 Send）。
+    tap 在该线程创建；优先处理 timeout / user-input 停用通知（不可读取
+    此时可能为空的 event），重新启用并同步修饰键状态；同 run loop 的
+    500ms timer 兜底检查。恢复不得等待 `Core` 锁，忙时延后重试。
+    已识别的固定切换热键即使处理 panic 也必须吞掉，并吞掉配对 keyup。
   - 截图线程：调度线程 + 2 个 worker，写入 `ThumbCache`
     （`Arc<RwLock<HashMap<u32, Thumb>>>`）。
   - 后台线程 → 主线程的命令通过 `CMD_QUEUE` + 主 run loop 上的
     `CFRunLoopTimer`（每 100ms 排空）投递。**禁止在后台线程碰任何
     AppKit 对象**。
   - 叠加层动画：无（选中框跟随鼠标/键盘即时切换，不做滑动动画）。
+- **共享锁范围**：持有 `Core` 时禁止系统窗口枚举、AppKit 显示器查询、
+  等待缩略图锁或唤醒主线程；先快照/修改纯 Rust 状态，释放锁再执行。
+- **诊断日志**：`~/Library/Logs/winflow.log`（可用 `WINFLOW_LOG_FILE`
+  覆盖）。回调只写有界非阻塞队列，现有 tick 线程落盘；记录 tap 启用/
+  恢复/慢回调/异常，单文件 1MiB 轮转并保留上一份，不记录普通按键。
 - **不要用 libdispatch**：本机 SDK 的 libdispatch.tbd 只声明了 arm64e，
   普通 arm64 链接会失败（`dispatch_get_main_queue` 等符号无法链接）。
   `CFRunLoopSource` 在 macOS 26 上经 FFI 创建会在
@@ -100,7 +119,8 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   已是正向，加 `translate(0,h)+scale(1,-1)` 会把缩略图上下颠倒，
   曾致缩略图倒置 bug，已移除），只存缩略高度像素（高度 =
   `thumb_height` × 显示器 backing scale，默认 200pt × 2 = 400px，
-  1:1 显示不模糊；`thumb_px_scale` 为额外清晰度倍率，默认 1.0），
+  正常预算下 1:1 显示；多窗口时后台预览按预算缩小，选中及邻近候选
+  优先保留高清；`thumb_px_scale` 为额外清晰度倍率，默认 1.0），
   缩放用 `kCGInterpolationHigh`，原始大图立即释放。
   NSImage 缓存只在主线程持有（`thumb_ns`，按 gen 失效）。
 - **ObjC 调用注意事项**：`msg_send!` 的多参数 selector 必须用冒号形式
@@ -127,12 +147,17 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   AX raise/focus、App 激活回退。
 - `capture.rs` — 后台截图调度（启动预热 + 空闲时重同步 tracked）+ worker
   池 + `ThumbCache`。
+- `lifecycle.rs` — 主线程注册 Workspace 通知，回调仅派发 Rust 命令；
+  独立暂停原因、窗口集合 250ms 去抖。ShowReady 同时校验唤出代次和
+  ⌘ 交互代次；过渡期间保持面板尺寸但清除旧桌面的可激活条目。
 - `layout.rs` — 纯数学网格布局（等高/变宽、行打包、边界环绕导航、
   命中测试）。坐标一律 bottom-left（AppKit 风格）。
 - `state.rs` — `Core`（共享状态、LRU、模式）、`MainCmd` 命令、
   事件 tap、tick 线程、主线程命令队列（CFRunLoopTimer）。
 - `overlay.rs` — 主线程 UI：无边框透明 NSWindow + NSImageView，
-  每帧合成一张 NSImage（compose），鼠标事件本地监听，show/hide/
+  内容变化时合成 NSImage（compose），选中框独立原生视图，不显示底部说明文字或窗口详情；
+  每卡片提供可访问性按钮，超量窗口采用自动跟随选择的视口。
+  鼠标事件本地监听，show/hide/
   activate/quick_switch 流程，权限检查；叠加层显隐由事件 tap 的
   ⌘ flags 变化驱动（按住展示、松开关闭），无失焦宽限期。
 - `permissions.rs` — 启动权限校验：`check()` 检测 AX/屏幕录制，
@@ -175,8 +200,9 @@ hjkl / 方向键 / 鼠标 多种切换方式。
 - 模式 2 只显示当前 Space 上前台程序的窗口；跨 Space 窗口不显示，
   也不做程序化跨 Space 切换。
 - 不显示最小化窗口（CGWindowList on-screen only）。
-- 缩略图只在窗口内容变化后按 `capture_interval` 刷新，不监听窗口
-  content 变化事件。
+- 后台缩略图按 `capture_interval` 刷新，不监听 content 变化事件；面板
+  打开时选中和邻近候选最多每 750ms、其他可见卡片最多每 3s 刷新，
+  更短的用户间隔优先，失败继续遵守退避。窗口多时在 32MiB 内分级清晰度。
 - 叠加层显示在当前聚焦窗口所在显示器上（`windows::focus_snapshot` 通过
   前台 PID + `AXFocusedWindow` 确定）；仅在无法解析聚焦窗口时回退到
   `ffi::cursor_display`，并居中于该显示器。

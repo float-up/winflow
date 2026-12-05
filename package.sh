@@ -92,9 +92,11 @@ fi)
 </plist>
 PLIST
 
-# ---- 签名（ad-hoc，保证 TCC 权限与启动器行为正常）----
-echo "==> codesign (ad-hoc)"
-codesign --force --sign - "$APP" >/dev/null
+# ad-hoc 可运行，但代码变化后不能保证复用 TCC 授权。
+# 本地反复测试用 dev.sh；正式打包也可指定固定证书。
+echo "==> codesign"
+codesign --force --sign "${WINFLOW_SIGN_IDENTITY:--}" "$APP" >/dev/null
+codesign --verify --strict "$APP"
 
 echo ""
 echo "打包完成: $APP"
@@ -106,8 +108,9 @@ if [ "$FLAG_INSTALL" = "1" ]; then
   echo "==> 拷贝到 /Applications"
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP" "/Applications/$APP_NAME.app"
-  codesign --force --sign - "/Applications/$APP_NAME.app" >/dev/null
+  codesign --verify --strict "/Applications/$APP_NAME.app"
   echo "已安装: /Applications/$APP_NAME.app"
+  APP="/Applications/$APP_NAME.app"
 fi
 
 if [ "$FLAG_OPEN" = "1" ]; then
