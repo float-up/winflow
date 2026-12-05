@@ -14,6 +14,10 @@ hjkl / 方向键 / 鼠标 多种切换方式。
      Chrome 窗口）。
    - 模式 2（`⌘\``，固定）：当前前台程序的窗口切换（模式 1 的子集），
      每窗口一条目。
+     同程序按 Bundle Identifier 识别，包含不同 PID 的多个实例（如 Coco）；
+     无 Bundle Identifier 时回退到 PID。主线程解析并刷新同应用 PID 集合，
+     后台只接收纯 Rust 数据；窗口激活和 `n_same_pid` 仍按真实 PID 处理。
+     叠加层刷新沿用唤起时的应用身份；快速切换缓存须匹配应用身份及 PID 集合。
    - **快捷键固定且覆盖系统**：HID 层事件 tap 必须吞掉 `⌘Tab`/`⌘\`` 的
      keydown，阻止系统切换器与系统窗口循环出现。`⌘⇧Tab` 打开模式 1
      （向后）。禁止把热键改回可配置。
@@ -82,12 +86,21 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   - 主线程：NSApplication run loop，拥有全部 UI（panel、渲染、激活）。
   - 事件 tap 线程：全局 `CGEventTap`（HID 层），处理全部键盘逻辑，
     只修改 `Core`（Mutex 保护，不包含 AppKit 对象，因此 Send）。
+    tap 在该线程创建；优先处理 timeout / user-input 停用通知（不可读取
+    此时可能为空的 event），重新启用并同步修饰键状态；同 run loop 的
+    500ms timer 兜底检查。恢复不得等待 `Core` 锁，忙时延后重试。
+    已识别的固定切换热键即使处理 panic 也必须吞掉，并吞掉配对 keyup。
   - 截图线程：调度线程 + 2 个 worker，写入 `ThumbCache`
     （`Arc<RwLock<HashMap<u32, Thumb>>>`）。
   - 后台线程 → 主线程的命令通过 `CMD_QUEUE` + 主 run loop 上的
     `CFRunLoopTimer`（每 100ms 排空）投递。**禁止在后台线程碰任何
     AppKit 对象**。
   - 叠加层动画：无（选中框跟随鼠标/键盘即时切换，不做滑动动画）。
+- **共享锁范围**：持有 `Core` 时禁止系统窗口枚举、AppKit 显示器查询、
+  等待缩略图锁或唤醒主线程；先快照/修改纯 Rust 状态，释放锁再执行。
+- **诊断日志**：`~/Library/Logs/winflow.log`（可用 `WINFLOW_LOG_FILE`
+  覆盖）。回调只写有界非阻塞队列，现有 tick 线程落盘；记录 tap 启用/
+  恢复/慢回调/异常，单文件 1MiB 轮转并保留上一份，不记录普通按键。
 - **不要用 libdispatch**：本机 SDK 的 libdispatch.tbd 只声明了 arm64e，
   普通 arm64 链接会失败（`dispatch_get_main_queue` 等符号无法链接）。
   `CFRunLoopSource` 在 macOS 26 上经 FFI 创建会在

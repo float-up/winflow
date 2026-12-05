@@ -12,6 +12,7 @@ Window switchers keep getting richer in features, yet the one thing that actuall
 
 - **Two fixed hotkeys, overriding the system.** There are only two: `⌘Tab` (all active windows on the current desktop) and ````⌘ ` ```` (all windows of the frontmost app on the current desktop). The system switcher is intercepted at the HID layer, so there are no hotkeys to configure — it just works out of the box.
 - **Active windows only.** The switcher only ever shows the active windows on the current display's current desktop — nothing hidden with `⌘M`, nothing minimized, and nothing merely closed with `⌘W` (the app itself still running).
+- **Multiple instances of the same app.** The current-app switcher matches Bundle Identifiers, so windows in separate processes (such as Coco) appear together. Apps without a Bundle Identifier fall back to PID matching; display and desktop boundaries still apply.
 - **Thumbnails are for locating, not for live preview.** The overlay shows a thumbnail of every active window on the desktop so you can see exactly where you're going. That's why they don't need to be real-time: they're captured asynchronously in the background — a full pass warms the cache at startup, and afterwards only changed windows are refreshed on a fixed schedule, so we never spam the screen-capture API.
 - **⌘ is everything.** Tap `⌘Tab` / ````⌘ ` ```` and release ⌘ quickly → instant switch back to the previous window, no UI at all. Hold ⌘ → the overlay appears and the selection follows you; release ⌘ → the highlighted window is activated automatically. No mouse, no Enter, no explicit confirmation.
 - **Keep your right hand on the keyboard.** The overlay is designed to minimize mouse travel: `hjkl` Vim-style navigation is recommended, with arrow keys, `Tab` / `Shift+Tab`, the scroll wheel, and hover-to-select (no click needed) as alternatives.
@@ -53,6 +54,8 @@ After the first run, grant winflow **Accessibility** and **Screen Recording** pe
 The icon source lives in `assets/icon.png` — replace it and re-package.
 
 Development / debugging:
+
+Event-tap startup, recovery, slow callbacks, and failures are recorded in `~/Library/Logs/winflow.log` (`WINFLOW_LOG_FILE` overrides the path). Logging uses a bounded queue and background writes; files rotate at 1 MiB with one previous file retained. Disabled taps are automatically re-enabled and modifier state is reconciled; a 500 ms watchdog checks for missed notifications.
 
 ```bash
 ./target/release/winflow --show               # pop the switcher once after 2s

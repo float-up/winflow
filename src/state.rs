@@ -5,7 +5,7 @@
 //!   and the main thread. It contains no AppKit objects, so it is Send.
 //! - All UI work (panel, rendering, activation) happens on the main thread.
 //!   Background threads only mutate `Core` and dispatch `MainCmd` to the main
-//!   queue via libdispatch (`dispatch_async_f`).
+//!   queue via a CFRunLoopTimer.
 
 use crate::ffi;
 use crate::layout::{self, Dir};
@@ -33,7 +33,7 @@ pub struct Item {
     pub y: f64,
     pub w: f64,
     pub h: f64,
-    /// Number of windows of the same app in the current (display-scoped) list.
+    /// Number of windows with the same PID across all on-screen displays.
     /// `1` lets `activate_item` skip the AX raise/focus round trips entirely.
     pub n_same_pid: usize,
 }
@@ -318,6 +318,10 @@ unsafe extern "C" fn process_cmds(_timer: ffi::CFRunLoopTimerRef, _info: *mut st
 
 struct TapCtx {
     shared: Arc<Mutex<Core>>,
+    /// Owned by the tap thread for the process lifetime.
+    port: ffi::CFMachPortRef,
+    recovery_pending: bool,
+    swallowed_switch_keys: [bool; 2],
     /// Currently held hotkey modifiers (alt|cmd|ctrl|shift).
     mods_down: u64,
     /// Timestamp of the last `p` keydown while the overlay was visible; a
@@ -325,38 +329,98 @@ struct TapCtx {
     last_p_press: Option<std::time::Instant>,
 }
 
+/// Create and service the tap on its owning thread. The watchdog shares this
+/// run loop; it never touches AppKit or adds a polling thread.
 pub fn start_tap(shared: Arc<Mutex<Core>>) {
-    let ctx = Box::into_raw(Box::new(TapCtx { shared, mods_down: 0, last_p_press: None }));
-    let mask = (1u64 << ffi::KCG_EVENT_KEY_DOWN)
-        | (1u64 << ffi::KCG_EVENT_KEY_UP)
-        | (1u64 << ffi::KCG_EVENT_FLAGS_CHANGED);
-    let port = unsafe {
-        ffi::CGEventTapCreate(
-            ffi::KCG_HID_EVENT_TAP,
-            ffi::KCG_HEAD_INSERT_EVENT_TAP,
-            ffi::KCG_EVENT_TAP_OPTION_DEFAULT,
-            mask,
-            tap_callback,
-            ctx as *mut std::ffi::c_void,
-        )
-    };
-    if port.is_null() {
-        util::log("event tap could not be created (accessibility permission?)");
-        return;
-    }
-    let source = unsafe { ffi::CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
-    let common = ffi::ThreadPtr(unsafe { ffi::kCFRunLoopCommonModes });
-    let port = ffi::ThreadPtr(port);
-    let source = ffi::ThreadPtr(source);
-    std::thread::spawn(move || unsafe {
-        ffi::CFRunLoopAddSource(
-            ffi::CFRunLoopGetCurrent(),
-            source.get() as ffi::CFRunLoopSourceRef,
-            common.get(),
-        );
-        ffi::CGEventTapEnable(port.get() as ffi::CFMachPortRef, true);
-        ffi::CFRunLoopRun();
+    std::thread::spawn(move || {
+        let mut ctx = Box::new(TapCtx {
+            shared,
+            port: std::ptr::null(),
+            mods_down: 0,
+            last_p_press: None,
+            recovery_pending: true,
+            swallowed_switch_keys: [false; 2],
+        });
+        let mask = (1u64 << ffi::KCG_EVENT_KEY_DOWN)
+            | (1u64 << ffi::KCG_EVENT_KEY_UP)
+            | (1u64 << ffi::KCG_EVENT_FLAGS_CHANGED);
+        let info = (&mut *ctx as *mut TapCtx).cast();
+        let mut attempts = 0;
+        let (port, source, timer) = loop {
+            let port = unsafe {
+                ffi::CGEventTapCreate(
+                    ffi::KCG_HID_EVENT_TAP, ffi::KCG_HEAD_INSERT_EVENT_TAP,
+                    ffi::KCG_EVENT_TAP_OPTION_DEFAULT, mask, tap_callback, info,
+                )
+            };
+            let source = if port.is_null() { std::ptr::null() } else {
+                unsafe { ffi::CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) }
+            };
+            let timer_ctx = ffi::CFRunLoopTimerContext {
+                version: 0, info, retain: None, release: None, copy_description: None,
+            };
+            let timer = unsafe {
+                ffi::CFRunLoopTimerCreate(
+                    std::ptr::null(), ffi::CFAbsoluteTimeGetCurrent() + 0.5,
+                    0.5, 0, 0, Some(tap_watchdog), &timer_ctx,
+                )
+            };
+            if !port.is_null() && !source.is_null() && !timer.is_null() {
+                break (port, source, timer);
+            }
+            unsafe {
+                ffi::cf_release(timer);
+                ffi::cf_release(source);
+                ffi::cf_release(port);
+            }
+            if attempts % 15 == 0 {
+                util::log("event tap setup failed; retrying (check Accessibility permission)");
+            }
+            attempts += 1;
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        };
+        ctx.port = port;
+        unsafe {
+            let rl = ffi::CFRunLoopGetCurrent();
+            ffi::CFRunLoopAddSource(rl, source, ffi::kCFRunLoopCommonModes);
+            ffi::CFRunLoopAddTimer(rl, timer, ffi::kCFRunLoopCommonModes);
+            ffi::CGEventTapEnable(port, true);
+        }
+        ctx.reconcile_modifiers();
+        util::log("HID event tap enabled; recovery watchdog active");
+        loop {
+            unsafe { ffi::CFRunLoopRun() };
+            util::log("event tap run loop returned unexpectedly; restarting");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     });
+}
+
+fn is_switch_key(keycode: u16) -> Option<usize> {
+    match keycode {
+        ffi::KVK_TAB => Some(0),
+        ffi::KVK_ANSI_GRAVE => Some(1),
+        _ => None,
+    }
+}
+
+fn is_reserved_hotkey(keycode: u16, flags: u64) -> bool {
+    let mods = flags & MOD_MASK;
+    (keycode == ffi::KVK_TAB
+        && (mods == ffi::KCG_EVENT_FLAG_COMMAND
+            || mods == ffi::KCG_EVENT_FLAG_COMMAND | ffi::KCG_EVENT_FLAG_SHIFT))
+        || (keycode == ffi::KVK_ANSI_GRAVE && mods == ffi::KCG_EVENT_FLAG_COMMAND)
+}
+
+/// Even if handling fails, an owned shortcut must not reach the system UI.
+fn guard_tap(fallback: bool, f: impl FnOnce() -> bool) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(swallow) => swallow || fallback,
+        Err(_) => {
+            util::log("event tap handler panicked; reserved shortcut remains intercepted");
+            fallback
+        }
+    }
 }
 
 unsafe extern "C" fn tap_callback(
@@ -365,32 +429,60 @@ unsafe extern "C" fn tap_callback(
     event: ffi::CGEventRef,
     refcon: *mut std::ffi::c_void,
 ) -> ffi::CGEventRef {
-    let ctx = &mut *(refcon as *mut TapCtx);
-    let keycode = ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_KEYCODE) as u16;
-    let flags = ffi::CGEventGetFlags(event);
-    // FFI callbacks must not unwind: a panic (e.g. a poisoned Core mutex or a
-    // handler bug) would otherwise abort the whole process.
-    let swallow = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ctx.handle(event_type, keycode, flags)
-    })) {
-        Ok(swallow) => swallow,
-        Err(e) => {
-            let msg = if let Some(s) = e.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = e.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unknown panic".to_string()
-            };
-            util::log(&format!("event tap panicked: {}", msg));
-            false // never swallow an event we failed to process
+    if refcon.is_null() { return event; }
+    // Out-of-band notifications may have no CGEvent. Handle them before any
+    // CGEventGet* call, and re-enable before attempting to acquire Core.
+    let mut fallback = false;
+    let swallow = guard_tap(false, || {
+        let ctx = &mut *(refcon as *mut TapCtx);
+        if event_type == ffi::KCG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == ffi::KCG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            ctx.reenable(if event_type == ffi::KCG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+                "timeout"
+            } else { "user-input notification" });
+            return false;
         }
-    };
-    if swallow {
-        std::ptr::null_mut()
-    } else {
-        event
-    }
+        if event.is_null() { return false; }
+        let keycode = ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_KEYCODE) as u16;
+        let flags = ffi::CGEventGetFlags(event);
+        if event_type == ffi::KCG_EVENT_KEY_DOWN && is_reserved_hotkey(keycode, flags) {
+            fallback = true;
+            if let Some(i) = is_switch_key(keycode) { ctx.swallowed_switch_keys[i] = true; }
+        }
+        if event_type == ffi::KCG_EVENT_KEY_UP {
+            if let Some(i) = is_switch_key(keycode) {
+                return std::mem::take(&mut ctx.swallowed_switch_keys[i]);
+            }
+        }
+        let started = std::time::Instant::now();
+        let mut completed = false;
+        let result = guard_tap(fallback, || {
+            let result = ctx.handle(event_type, keycode, flags);
+            completed = true;
+            result
+        });
+        if !completed { ctx.recovery_pending = true; }
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_millis(20) {
+            util::log(&format!("slow event tap callback: {}ms", elapsed.as_millis()));
+        }
+        result
+    });
+    if swallow || fallback { std::ptr::null_mut() } else { event }
+}
+
+unsafe extern "C" fn tap_watchdog(_timer: ffi::CFRunLoopTimerRef, info: *mut std::ffi::c_void) {
+    guard_tap(false, || {
+        if info.is_null() { return false; }
+        let ctx = &mut *(info as *mut TapCtx);
+        if !ffi::CGEventTapIsEnabled(ctx.port) {
+            ctx.reenable("watchdog detected disabled tap");
+        } else if ctx.recovery_pending {
+            ctx.reconcile_modifiers();
+        }
+        false
+    });
 }
 
 const MOD_MASK: u64 = ffi::KCG_EVENT_FLAG_ALTERNATE
@@ -399,65 +491,88 @@ const MOD_MASK: u64 = ffi::KCG_EVENT_FLAG_ALTERNATE
     | ffi::KCG_EVENT_FLAG_SHIFT;
 
 impl TapCtx {
-    fn handle(&mut self, event_type: u32, keycode: u16, flags: u64) -> bool {
-        match event_type {
-            ffi::KCG_EVENT_FLAGS_CHANGED => {
-                let now = flags & MOD_MASK;
-                // Both hotkeys use ⌘ as their only modifier, so a plain ⌘
-                // held/released check is enough to drive show/hide/quick-switch.
-                let cmd = ffi::KCG_EVENT_FLAG_COMMAND;
-                let prev_had = (self.mods_down & cmd) == cmd;
-                let now_had = (now & cmd) == cmd;
-                self.mods_down = now;
-                let mut core = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                // The overlay's visibility tracks the hotkey modifier (⌘): it
-                // is shown only while ⌘ is held, and released on ⌘ release.
-                core.cmd_held = now & ffi::KCG_EVENT_FLAG_COMMAND != 0;
-                if prev_had && !now_had {
-                    if core.quick_pending {
-                        // Released with the overlay not yet visible: always
-                        // toggle straight to the previous window. This covers
-                        // both a true quick tap AND a slightly slow tap (or a
-                        // release right as the overlay is still loading) —
-                        // without it, taps near the threshold occasionally did
-                        // nothing because the overlay had not shown yet.
-                        core.quick_pending = false;
-                        // The pending show is cancelled, so it is no longer
-                        // "loading" — clear this too, otherwise the next ⌘Tab
-                        // would never re-arm and the switcher would go dead.
-                        core.quick_show_dispatched = false;
-                        dispatch_main(MainCmd::QuickSwitch(core.quick_mode));
-                    } else if core.visible {
-                        // Releasing ⌘ switches to the window the selection box
-                        // is on (no explicit Enter/click needed) and closes the
-                        // overlay — the classic hold-to-preview, release-to-switch.
-                        let sel = core.selection;
-                        dispatch_main(MainCmd::Activate(sel));
-                    } else {
-                        // Overlay not visible: cancel any Show still in the
-                        // command queue (e.g. ⌘⇧Tab released within ~100ms).
-                        dispatch_main(MainCmd::Hide);
-                    }
-                }
-                false // never swallow modifier up/down
+    fn reenable(&mut self, reason: &str) {
+        unsafe { ffi::CGEventTapEnable(self.port, true) };
+        self.recovery_pending = true;
+        self.last_p_press = None;
+        util::log(&format!("event tap recovery: {reason}; enabled={}", unsafe {
+            ffi::CGEventTapIsEnabled(self.port)
+        }));
+        self.reconcile_modifiers();
+    }
+
+    fn reconcile_modifiers(&mut self) {
+        // Do not stall recovery behind a busy Core. The watchdog retries.
+        let shared = self.shared.clone();
+        let mut core = match shared.try_lock() {
+            Ok(core) => core,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let flags = unsafe { ffi::CGEventSourceFlagsState(ffi::KCG_EVENT_SOURCE_STATE_HID_SYSTEM) };
+        let mut cmds = Vec::new();
+        self.sync_modifiers(&mut core, flags, &mut cmds);
+        self.recovery_pending = false;
+        drop(core);
+        for cmd in cmds { dispatch_main(cmd); }
+    }
+
+    fn sync_modifiers(&mut self, core: &mut Core, flags: u64, cmds: &mut Vec<MainCmd>) {
+        let had_cmd = self.mods_down & ffi::KCG_EVENT_FLAG_COMMAND != 0 || core.cmd_held;
+        self.mods_down = flags & MOD_MASK;
+        core.cmd_held = self.mods_down & ffi::KCG_EVENT_FLAG_COMMAND != 0;
+        if !core.cmd_held && (had_cmd || core.quick_pending || core.quick_show_dispatched) {
+            let quick = core.quick_pending;
+            core.quick_pending = false;
+            core.quick_show_dispatched = false;
+            if quick {
+                cmds.push(MainCmd::QuickSwitch(core.quick_mode));
+            } else if core.visible {
+                cmds.push(MainCmd::Activate(core.selection));
+            } else {
+                cmds.push(MainCmd::Hide);
             }
-            ffi::KCG_EVENT_KEY_DOWN => self.on_key_down(keycode, flags),
-            _ => false,
         }
     }
 
-    fn on_key_down(&mut self, keycode: u16, flags: u64) -> bool {
+    fn handle(&mut self, event_type: u32, keycode: u16, flags: u64) -> bool {
+        if !matches!(event_type, ffi::KCG_EVENT_FLAGS_CHANGED | ffi::KCG_EVENT_KEY_DOWN) {
+            return false;
+        }
+        let shared = self.shared.clone();
+        let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cmds = Vec::new();
+        let swallow = match event_type {
+            ffi::KCG_EVENT_FLAGS_CHANGED => {
+                self.sync_modifiers(&mut core, flags, &mut cmds);
+                false
+            }
+            ffi::KCG_EVENT_KEY_DOWN => {
+                // Repair a missed Command-down after startup/tap recovery.
+                if flags & ffi::KCG_EVENT_FLAG_COMMAND != 0 {
+                    self.sync_modifiers(&mut core, flags, &mut cmds);
+                }
+                self.on_key_down(&mut core, keycode, flags, &mut cmds)
+            }
+            _ => false,
+        };
+        drop(core);
+        // CF timer wakeups and the command-queue lock are outside Core.
+        for cmd in cmds { dispatch_main(cmd); }
+        swallow
+    }
+
+    fn on_key_down(&mut self, core: &mut Core, keycode: u16, flags: u64, cmds: &mut Vec<MainCmd>) -> bool {
         let mods = flags & MOD_MASK;
         let h1 = HOTKEY_SPACE;
         let h2 = HOTKEY_APP;
-        let mut core = self.shared.lock().unwrap_or_else(|e| e.into_inner());
 
         // ⌘Shift+Tab: open the space switcher backwards like the system.
         if !core.visible
             && keycode == ffi::KVK_TAB
             && mods == (ffi::KCG_EVENT_FLAG_COMMAND | ffi::KCG_EVENT_FLAG_SHIFT)
         {
-            dispatch_main(MainCmd::Show(Mode::Space, true));
+            cmds.push(MainCmd::Show(Mode::Space, true));
             return true;
         }
 
@@ -465,9 +580,9 @@ impl TapCtx {
         if mods == h1.mods && keycode == h1.keycode {
             if core.visible && core.mode == Mode::Space {
                 core.nav_next();
-                dispatch_main(MainCmd::Redraw);
+                cmds.push(MainCmd::Redraw);
             } else {
-                arm_quick(&mut core, Mode::Space);
+                arm_quick(core, Mode::Space);
             }
             return true;
         }
@@ -475,9 +590,9 @@ impl TapCtx {
         if mods == h2.mods && keycode == h2.keycode {
             if core.visible && core.mode == Mode::App {
                 core.nav_next();
-                dispatch_main(MainCmd::Redraw);
+                cmds.push(MainCmd::Redraw);
             } else {
-                arm_quick(&mut core, Mode::App);
+                arm_quick(core, Mode::App);
             }
             return true;
         }
@@ -498,7 +613,7 @@ impl TapCtx {
             // the overlay nor a follow-up QuickSwitch fires on ⌘ release.
             core.quick_pending = false;
             core.quick_show_dispatched = false;
-            dispatch_main(MainCmd::ActivateTag(n));
+            cmds.push(MainCmd::ActivateTag(n));
             return true;
         }
 
@@ -514,12 +629,12 @@ impl TapCtx {
                     changed = true;
                 }
                 ffi::KVK_ESCAPE => {
-                    dispatch_main(MainCmd::Hide);
+                    cmds.push(MainCmd::Hide);
                     return true;
                 }
                 ffi::KVK_RETURN => {
                     let sel = core.selection;
-                    dispatch_main(MainCmd::Activate(sel));
+                    cmds.push(MainCmd::Activate(sel));
                     return true;
                 }
                 ffi::KVK_ANSI_H | ffi::KVK_LEFT_ARROW => {
@@ -550,11 +665,11 @@ impl TapCtx {
                     if is_double {
                         self.last_p_press = None;
                         if let Some(it) = core.items.get(core.selection) {
-                            dispatch_main(MainCmd::ToggleTag(it.id));
+                            cmds.push(MainCmd::ToggleTag(it.id));
                         }
                     } else {
                         self.last_p_press = Some(now);
-                        dispatch_main(MainCmd::TagHint(
+                        cmds.push(MainCmd::TagHint(
                             format!("再按一次 P 添加/移除标签（⌘⇧1-{} 快速切换）", MAX_TAGS),
                         ));
                     }
@@ -562,7 +677,7 @@ impl TapCtx {
                 _ => {}
             }
             if changed {
-                dispatch_main(MainCmd::Redraw);
+                cmds.push(MainCmd::Redraw);
             }
             // Swallow every key while the overlay is up so it never reaches
             // the application underneath.
@@ -603,6 +718,7 @@ pub fn start_quick_timer(shared: Arc<Mutex<Core>>) {
             let mode = core.quick_mode;
             // `quick_pending` stays set until Show() actually processes, so
             // repeated ⌘Tab keydowns while the overlay loads do not re-arm.
+            drop(core);
             dispatch_main(MainCmd::Show(mode, true));
         }
     });
@@ -613,6 +729,7 @@ pub fn start_quick_timer(shared: Arc<Mutex<Core>>) {
 pub fn start_tick() {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(150));
+        util::flush_logs();
         dispatch_main(MainCmd::Tick);
     });
 }
@@ -661,5 +778,129 @@ mod tag_tests {
         assert_eq!(core.tag_of(7), Some(1));
         assert_eq!(core.tag_of(9), Some(3));
         assert_eq!(core.tag_of(42), None);
+    }
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+
+    fn context() -> TapCtx {
+        TapCtx {
+            shared: Arc::new(Mutex::new(Core::new(true))),
+            port: std::ptr::null(), mods_down: 0, last_p_press: None,
+            recovery_pending: false, swallowed_switch_keys: [false; 2],
+        }
+    }
+
+    #[test]
+    fn missed_command_down_is_repaired_and_repeat_does_not_rearm() {
+        let mut ctx = context();
+        assert!(ctx.handle(ffi::KCG_EVENT_KEY_DOWN, ffi::KVK_TAB, ffi::KCG_EVENT_FLAG_COMMAND));
+        let deadline = {
+            let core = ctx.shared.lock().unwrap();
+            assert!(core.cmd_held && core.quick_pending);
+            assert_eq!(core.quick_mode, Mode::Space);
+            core.quick_deadline
+        };
+        assert!(ctx.handle(ffi::KCG_EVENT_KEY_DOWN, ffi::KVK_TAB, ffi::KCG_EVENT_FLAG_COMMAND));
+        assert_eq!(ctx.shared.lock().unwrap().quick_deadline, deadline);
+    }
+
+    #[test]
+    fn recovery_after_missed_release_quick_switches_once() {
+        let mut ctx = context();
+        let mut core = Core::new(true);
+        core.cmd_held = true;
+        core.quick_pending = true;
+        core.quick_show_dispatched = true;
+        core.quick_mode = Mode::App;
+        let mut cmds = Vec::new();
+        ctx.sync_modifiers(&mut core, 0, &mut cmds);
+        assert!(matches!(cmds.as_slice(), [MainCmd::QuickSwitch(Mode::App)]));
+        assert!(!core.cmd_held && !core.quick_pending && !core.quick_show_dispatched);
+        cmds.clear();
+        ctx.sync_modifiers(&mut core, 0, &mut cmds);
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn recovery_keeps_held_overlay_and_activates_selection_on_release_once() {
+        let mut ctx = context();
+        let mut core = Core::new(true);
+        core.visible = true;
+        core.selection = 2;
+        let mut cmds = Vec::new();
+        ctx.sync_modifiers(&mut core, ffi::KCG_EVENT_FLAG_COMMAND, &mut cmds);
+        assert!(core.cmd_held && core.visible && cmds.is_empty());
+        ctx.sync_modifiers(&mut core, 0, &mut cmds);
+        assert!(matches!(cmds.as_slice(), [MainCmd::Activate(2)]));
+        // Main-thread activation might not have run yet. Do not enqueue twice.
+        cmds.clear();
+        ctx.sync_modifiers(&mut core, 0, &mut cmds);
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn recovery_does_not_wait_for_core_lock() {
+        let mut ctx = context();
+        ctx.recovery_pending = true;
+        let shared = ctx.shared.clone();
+        let _busy = shared.lock().unwrap();
+        ctx.reconcile_modifiers(); // would deadlock if recovery used lock()
+        assert!(ctx.recovery_pending);
+    }
+
+    #[test]
+    fn callback_panic_preserves_only_reserved_shortcuts() {
+        for key in [ffi::KVK_TAB, ffi::KVK_ANSI_GRAVE] {
+            let reserved = is_reserved_hotkey(key, ffi::KCG_EVENT_FLAG_COMMAND);
+            assert!(guard_tap(reserved, || panic!("simulated handler failure")));
+        }
+        assert!(is_reserved_hotkey(ffi::KVK_TAB, ffi::KCG_EVENT_FLAG_COMMAND | ffi::KCG_EVENT_FLAG_SHIFT));
+        assert!(!guard_tap(is_reserved_hotkey(ffi::KVK_ANSI_A, ffi::KCG_EVENT_FLAG_COMMAND), || panic!("ordinary key")));
+        assert!(!is_reserved_hotkey(ffi::KVK_TAB, ffi::KCG_EVENT_FLAG_COMMAND | ffi::KCG_EVENT_FLAG_ALTERNATE));
+    }
+
+    #[test]
+    fn callback_swallows_owned_keyup_even_after_command_release() {
+        let mut ctx = context();
+        ctx.swallowed_switch_keys[0] = true;
+        let event = unsafe { ffi::CGEventCreateKeyboardEvent(std::ptr::null(), ffi::KVK_TAB, false) };
+        assert!(!event.is_null());
+        unsafe {
+            ffi::CGEventSetFlags(event, 0);
+            let info = (&mut ctx as *mut TapCtx).cast();
+            assert!(tap_callback(std::ptr::null(), ffi::KCG_EVENT_KEY_UP, event, info).is_null());
+            assert_eq!(tap_callback(std::ptr::null(), ffi::KCG_EVENT_KEY_UP, event, info), event);
+            ffi::cf_release(event);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires macOS event-listening permission; creates a temporary listen-only tap"]
+    fn live_disabled_notifications_reenable_tap_with_null_event() {
+        let mut ctx = context();
+        let info = (&mut ctx as *mut TapCtx).cast();
+        unsafe {
+            // Listen-only: this test cannot swallow the user's actual keys.
+            let port = ffi::CGEventTapCreate(
+                ffi::KCG_HID_EVENT_TAP, ffi::KCG_HEAD_INSERT_EVENT_TAP, 1,
+                1u64 << ffi::KCG_EVENT_KEY_DOWN, tap_callback, info,
+            );
+            assert!(!port.is_null(), "event-listening permission required");
+            ctx.port = port;
+            for kind in [ffi::KCG_EVENT_TAP_DISABLED_BY_TIMEOUT, ffi::KCG_EVENT_TAP_DISABLED_BY_USER_INPUT] {
+                ffi::CGEventTapEnable(port, false);
+                assert!(!ffi::CGEventTapIsEnabled(port));
+                tap_callback(std::ptr::null(), kind, std::ptr::null_mut(), info);
+                assert!(ffi::CGEventTapIsEnabled(port));
+            }
+            ffi::CGEventTapEnable(port, false);
+            tap_watchdog(std::ptr::null(), info);
+            assert!(ffi::CGEventTapIsEnabled(port));
+            ffi::CFMachPortInvalidate(port);
+            ffi::cf_release(port);
+        }
     }
 }

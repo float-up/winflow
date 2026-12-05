@@ -49,11 +49,13 @@ pub struct AppInner {
     thumb_ns: HashMap<u32, (u64, ffi::MainThreadPtr)>,
     /// App pid that was frontmost right before the overlay opened.
     prev_app_pid: Option<i32>,
+    /// Application identity captured before the overlay takes focus.
+    app_scope: Option<windows::AppScope>,
     /// Focused window id on the overlay's display (resolved by AX, with CG
     /// order as fallback), used to sync `active` for multi-window apps.
     front_window: Option<u32>,
     /// Last `windows::collect` result, reused by `quick_switch` for rapid A↔B
-    /// toggling on the same display/mode.
+    /// toggling on the same display/mode/application membership.
     collect_cache: Option<CollectCache>,
     initialized: bool,
     warned_screen: bool,
@@ -85,6 +87,7 @@ pub struct AppInner {
 struct CollectCache {
     mode: Mode,
     display_id: u32,
+    app_scope: Option<windows::AppScope>,
     items: Vec<Item>,
     at: Instant,
 }
@@ -108,7 +111,7 @@ const ACTIVATE_GRACE: std::time::Duration = std::time::Duration::from_millis(200
 
 /// How long a cached quick-switch window list stays reusable. Rapid A↔B
 /// toggling re-collects (CGWindowList + sanitize) on every tap otherwise; within
-/// this window the list is reused and only the cheap frontmost-app query runs.
+/// this window the list is reused after checking focus and app membership.
 const COLLECT_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// How long tag feedback / hint text stays visible in the overlay.
@@ -145,6 +148,7 @@ pub fn init_app(cfg: Config, shared: Arc<Mutex<Core>>, thumbs: Arc<RwLock<ThumbC
         _monitor: ffi::MainThreadPtr(std::ptr::null_mut()),
         thumb_ns: HashMap::new(),
         prev_app_pid: None,
+        app_scope: None,
         front_window: None,
         collect_cache: None,
         initialized: false,
@@ -281,6 +285,11 @@ impl AppInner {
             .unwrap_or_else(|| unsafe { ffi::cursor_display() });
         let display_id = self.display_id;
         self.prev_app_pid = front_pid;
+        self.app_scope = if mode == Mode::App {
+            front_pid.and_then(|pid| windows::AppScope::for_pid(pid, mtm()))
+        } else {
+            None
+        };
         {
             let mut core = self.shared.lock().unwrap();
             core.mode = mode;
@@ -293,14 +302,15 @@ impl AppInner {
         // The expensive part — CGWindowList enumeration + sanitize — runs on a
         // background thread so the main run loop isn't blocked while the
         // overlay is being prepared. The result comes back as `ShowReady`.
-        // (Only CG/CoreFoundation is touched here; `front_pid` was computed on
-        // the main thread because NSWorkspace is AppKit.)
+        // App membership is resolved on the main thread; the worker receives
+        // only Rust data and touches CG/CoreFoundation.
         let cfg = self.cfg.clone();
         let prev_app_pid = self.prev_app_pid;
+        let app_scope = self.app_scope.clone();
         let our_pid = std::process::id();
         std::thread::spawn(move || {
             let dbounds = unsafe { ffi::display_bounds(display_id) };
-            let items = windows::collect(&cfg, mode, our_pid, dbounds.as_ref(), front_pid);
+            let items = windows::collect(&cfg, mode, our_pid, dbounds.as_ref(), app_scope.as_ref());
             let front_window = focused_window
                 .filter(|id| items.iter().any(|i| i.id == *id))
                 .or_else(|| {
@@ -416,7 +426,16 @@ impl AppInner {
         };
         self.display_id = display;
         let dbounds = unsafe { ffi::display_bounds(display) };
-        let items = windows::collect(&self.cfg, mode, std::process::id(), dbounds.as_ref(), None);
+        if let Some(scope) = &mut self.app_scope {
+            scope.refresh(mtm());
+        }
+        let items = windows::collect(
+            &self.cfg,
+            mode,
+            std::process::id(),
+            dbounds.as_ref(),
+            self.app_scope.as_ref(),
+        );
         // The freshly collected list is in CG order (front-to-back); capture
         // the frontmost window of the front app BEFORE any MRU reorder.
         self.front_window = self
@@ -442,11 +461,11 @@ impl AppInner {
 
     /// Order `core.items` (selection/active/MRU) and rebuild layout rects.
     fn layout_items(&mut self, sel: Option<u32>) {
+        let (sw, sh) = self.screen_size();
         let mut core = self.shared.lock().unwrap();
         let mru = core.mru.clone();
         let active = core.active;
         order_items(&mut core.items, &mru, sel, active);
-        let (sw, sh) = self.screen_size();
         core.layout = Some(layout::compute(&core.items, sw, sh, &self.cfg));
         core.selection = core.selection.min(core.items.len().saturating_sub(1));
     }
@@ -546,14 +565,22 @@ impl AppInner {
     fn quick_switch(&mut self, mode: Mode) {
         let focus = windows::focus_snapshot();
         let front_pid = focus.map(|f| f.pid);
+        let app_scope = if mode == Mode::App {
+            front_pid.and_then(|pid| windows::AppScope::for_pid(pid, mtm()))
+        } else {
+            None
+        };
         let display = focus
             .and_then(|f| f.display_id)
             .unwrap_or_else(|| unsafe { ffi::cursor_display() });
-        // Reuse a recent collect for the same display/mode so a rapid A↔B
+        // Reuse a recent collect for the same display/mode/app membership so a rapid A↔B
         // toggle doesn't re-enumerate + sanitize the full CG window list on
         // every tap. Stale caches fall back to a fresh collect.
         let cache_hit = self.collect_cache.as_ref().is_some_and(|c| {
-            c.mode == mode && c.display_id == display && c.at.elapsed() < COLLECT_CACHE_TTL
+            c.mode == mode
+                && c.display_id == display
+                && c.app_scope == app_scope
+                && c.at.elapsed() < COLLECT_CACHE_TTL
         });
         let items = if cache_hit {
             self.collect_cache.as_ref().unwrap().items.clone()
@@ -564,11 +591,12 @@ impl AppInner {
                 mode,
                 std::process::id(),
                 dbounds.as_ref(),
-                front_pid,
+                app_scope.as_ref(),
             );
             self.collect_cache = Some(CollectCache {
                 mode,
                 display_id: display,
+                app_scope,
                 items: items.clone(),
                 at: Instant::now(),
             });

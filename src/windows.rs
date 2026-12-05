@@ -6,9 +6,68 @@ use crate::ffi;
 use crate::state::{Item, Mode};
 use crate::util;
 use objc2::rc::Retained;
-use objc2::{msg_send, ClassType};
+use objc2::{msg_send, ClassType, MainThreadMarker};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AppIdentity {
+    Bundle(String),
+    Process(i32),
+}
+
+/// Main-thread-resolved application membership. Contains only Rust data so
+/// background collection never needs to access NSRunningApplication/AppKit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppScope {
+    identity: AppIdentity,
+    pids: Vec<i32>,
+}
+
+impl AppScope {
+    pub fn for_pid(pid: i32, mtm: MainThreadMarker) -> Option<Self> {
+        if pid <= 0 {
+            return None;
+        }
+        let bundle = running_app(pid)
+            .and_then(|app| app.bundleIdentifier())
+            .map(|id| id.to_string())
+            .filter(|id| !id.is_empty());
+        let identity = bundle
+            .map(AppIdentity::Bundle)
+            .unwrap_or(AppIdentity::Process(pid));
+        let mut scope = Self { identity, pids: Vec::new() };
+        scope.refresh(mtm);
+        // Keep the focused process even if LaunchServices is still catching up.
+        scope.pids.push(pid);
+        scope.pids.sort_unstable();
+        scope.pids.dedup();
+        Some(scope)
+    }
+
+    /// Refresh membership without changing the application selected at show
+    /// time, even if winflow is now frontmost or the original process exited.
+    pub fn refresh(&mut self, _mtm: MainThreadMarker) {
+        self.pids = match &self.identity {
+            AppIdentity::Bundle(bundle) => {
+                let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                    &util::ns_string(bundle),
+                );
+                apps.iter()
+                    .map(|app| app.processIdentifier())
+                    .filter(|pid| *pid > 0)
+                    .collect()
+            }
+            AppIdentity::Process(pid) => vec![*pid],
+        };
+        self.pids.sort_unstable();
+        self.pids.dedup();
+    }
+
+    fn contains(&self, pid: i32) -> bool {
+        self.pids.binary_search(&pid).is_ok()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FocusSnapshot {
@@ -280,28 +339,26 @@ pub fn window_ids_all() -> HashSet<u32> {
 }
 
 /// Collect the item list for a mode.
-/// Returns (items, mode-2 pid).
 ///
 /// `display` is the frame (global CG coords) of the display the switcher is
 /// scoped to. Each display's current desktop is its own independent world:
 /// `CGWindowList` is on-screen-only, so once windows are limited to one
 /// display's bounds they are exactly that display's current desktop.
 ///
-/// `front_pid` is the frontmost app pid for `Mode::App`. It must be computed
-/// by the caller on the main thread when `collect` runs off-thread
-/// (NSWorkspace is AppKit and must not be touched from a background thread);
-/// `None` lets `collect` query it itself (only valid on the main thread).
+/// `app_scope` is resolved on the main thread before collecting `Mode::App`.
+/// No scope means no app windows; `Mode::Space` does not need a scope.
+/// Collection itself uses only CG/CoreFoundation and can run off-thread.
 pub fn collect(
     cfg: &Config,
     mode: Mode,
     our_pid: u32,
     display: Option<&(f64, f64, f64, f64)>,
-    front_pid: Option<i32>,
+    app_scope: Option<&AppScope>,
 ) -> Vec<Item> {
     let mut wins = all_windows();
     wins.retain(|w| w.pid != our_pid as i32);
     sanitize(&mut wins, cfg);
-    scope_and_annotate(wins, mode, display, front_pid, our_pid)
+    scope_and_annotate(wins, mode, display, app_scope, our_pid)
 }
 
 /// Post-sanitize stage of `collect`: compute per-app sibling counts, scope to
@@ -316,7 +373,7 @@ fn scope_and_annotate(
     wins: Vec<Win>,
     mode: Mode,
     display: Option<&(f64, f64, f64, f64)>,
-    front_pid: Option<i32>,
+    app_scope: Option<&AppScope>,
     our_pid: u32,
 ) -> Vec<Item> {
     let mut counts: HashMap<i32, usize> = HashMap::new();
@@ -343,15 +400,14 @@ fn scope_and_annotate(
             wins.iter().map(|w| item_from(w, counts[&w.pid])).collect()
         }
         Mode::App => {
-            // Subset of Mode::Space: only the frontmost app's windows.
-            let front = match front_pid {
-                Some(p) => p,
-                None => frontmost_pid().unwrap_or(-1),
-            };
-            if front <= 0 || front == our_pid as i32 {
-                return Vec::new();
-            }
-            wins.iter().filter(|w| w.pid == front).map(|w| item_from(w, counts[&w.pid])).collect()
+            // One application may have several processes (e.g. Coco starts
+            // each window with `open -n`). Preserve each window's real PID for
+            // activation and the per-process sibling count for AX decisions.
+            let Some(scope) = app_scope else { return Vec::new() };
+            wins.iter()
+                .filter(|w| w.pid != our_pid as i32 && scope.contains(w.pid))
+                .map(|w| item_from(w, counts[&w.pid]))
+                .collect()
         }
     }
 }
@@ -831,5 +887,51 @@ mod sanitize_tests {
         let display = (2000.0, 0.0, 1000.0, 800.0);
         let items = scope_and_annotate(wins, Mode::Space, Some(&display), None, 9999);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn app_mode_includes_instances_but_preserves_display_and_process_counts() {
+        let mut wins = vec![
+            win(10, 1, "coco", 0.0, 0.0, 800.0, 600.0),
+            win(20, 2, "coco", 0.0, 0.0, 800.0, 600.0),
+            win(20, 3, "coco", 2000.0, 0.0, 800.0, 600.0),
+            win(30, 4, "coco", 0.0, 0.0, 800.0, 600.0),
+            // Identical owner/title, but not a process of this application.
+            win(40, 5, "coco", 0.0, 0.0, 800.0, 600.0),
+            win(30, 6, "", 100.0, 100.0, 400.0, 300.0),
+        ];
+        let mut offscreen = win(30, 7, "another Space", 0.0, 0.0, 800.0, 600.0);
+        offscreen.onscreen = false;
+        wins.push(offscreen);
+        sanitize(&mut wins, &Config::default());
+        let scope = AppScope {
+            identity: AppIdentity::Bundle("app.coco.editor".into()),
+            pids: vec![10, 20, 30],
+        };
+        let display = (0.0, 0.0, 1920.0, 1080.0);
+        let items = scope_and_annotate(wins, Mode::App, Some(&display), Some(&scope), 9999);
+        assert_eq!(items.iter().map(|w| w.id).collect::<Vec<_>>(), vec![1, 2, 4]);
+        assert_eq!(items.iter().map(|w| w.pid).collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert_eq!(items.iter().map(|w| w.n_same_pid).collect::<Vec<_>>(), vec![1, 2, 1]);
+    }
+
+    #[test]
+    fn app_mode_without_bundle_keeps_only_same_pid_windows() {
+        let wins = vec![
+            win(10, 1, "editor", 0.0, 0.0, 800.0, 600.0),
+            win(10, 2, "editor", 10.0, 10.0, 800.0, 600.0),
+            win(20, 3, "editor", 20.0, 20.0, 800.0, 600.0),
+        ];
+        let scope = AppScope { identity: AppIdentity::Process(10), pids: vec![10] };
+        let items = scope_and_annotate(wins, Mode::App, None, Some(&scope), 9999);
+        assert_eq!(items.iter().map(|w| w.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn app_mode_missing_scope_or_own_process_returns_empty() {
+        let wins = vec![win(10, 1, "winflow", 0.0, 0.0, 800.0, 600.0)];
+        assert!(scope_and_annotate(wins.clone(), Mode::App, None, None, 9999).is_empty());
+        let scope = AppScope { identity: AppIdentity::Process(10), pids: vec![10] };
+        assert!(scope_and_annotate(wins, Mode::App, None, Some(&scope), 10).is_empty());
     }
 }

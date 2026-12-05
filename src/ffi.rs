@@ -105,6 +105,9 @@ pub const KCG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 pub const KCG_EVENT_KEY_DOWN: u32 = 10;
 pub const KCG_EVENT_KEY_UP: u32 = 11;
 pub const KCG_EVENT_FLAGS_CHANGED: u32 = 12;
+pub const KCG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+pub const KCG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+pub const KCG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 pub const KCG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
 pub const KCG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
@@ -235,7 +238,13 @@ extern "C" {
         userInfo: *mut c_void,
     ) -> CFMachPortRef;
     pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    pub fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+    pub fn CGEventSourceFlagsState(state: i32) -> CGEventFlags;
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    #[cfg(test)]
+    pub fn CGEventCreateKeyboardEvent(source: *const c_void, keycode: u16, down: bool) -> CGEventRef;
+    #[cfg(test)]
+    pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     pub fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     pub fn CGEventCreate(allocator: *const c_void) -> CGEventRef;
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
@@ -302,6 +311,8 @@ extern "C" {
         port: CFMachPortRef,
         order: CFIndex,
     ) -> CFRunLoopSourceRef;
+    #[cfg(test)]
+    pub fn CFMachPortInvalidate(port: CFMachPortRef);
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopRun();

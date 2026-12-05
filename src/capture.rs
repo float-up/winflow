@@ -55,49 +55,28 @@ pub fn start(
             // opened) is acted on almost immediately instead of waiting for
             // the next full capture-interval pass.
             std::thread::sleep(Duration::from_millis(50));
-            let mut core = shared.lock().unwrap();
-            // The interval is runtime-adjustable via the settings panel, so
-            // read it from Core every cycle.
-            let interval = Duration::from_millis(core.capture_interval_ms.max(200));
-
-            // While the overlay is closed, keep `tracked` in sync with the
-            // on-screen windows so thumbnails stay warm for the next show
-            // (background capture runs continuously from launch). This is a
-            // cheap id-only re-sync (no sanitize); exactness does not matter
-            // because show() re-collects and re-warms anyway. Re-warm at most
-            // every ~10s to keep the window-list query cheap.
-            let resync = !core.visible && last_resync.elapsed() >= Duration::from_secs(10);
-
-            // `refresh_all` (startup warm-up / overlay opened / desktop change)
-            // triggers an immediate pass, but that pass captures only MISSING
-            // or provisional thumbnails — never one that is merely stale.
-            // Stale thumbnails are refreshed exclusively by the periodic
-            // `stale_due` pass below, so waking the overlay never re-captures
-            // an already-cached image (and fresh thumbnails are never touched
-            // by either pass).
-            let refresh_all = std::mem::take(&mut core.refresh_all);
-            let stale_due = last_stale_pass.elapsed() >= interval;
-
-            // A first frame can be partially drawn while a window is still
-            // settling (launch/restore animation). Any unconfirmed thumbnail
-            // that has had `SETTLE` to settle needs a confirm re-capture.
-            // Hold the thumbnail read lock once for both the provisional scan
-            // and the job-list build below (was: one lock per tracked id).
-            let thumbs_r = thumbs.read().unwrap();
-            let provisional_due = core.tracked.iter().any(|id| {
-                thumbs_r
-                    .get(id)
-                    .is_some_and(|th| !th.confirmed && th.at.elapsed() >= SETTLE)
-            });
-            let capture = refresh_all || stale_due || provisional_due;
-
+            let (interval, refresh_all, resync, mut tracked) = {
+                let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    Duration::from_millis(core.capture_interval_ms.max(200)),
+                    std::mem::take(&mut core.refresh_all),
+                    !core.visible && last_resync.elapsed() >= Duration::from_secs(10),
+                    core.tracked.clone(),
+                )
+            };
+            // System enumeration can block. Neither it nor thumbnail lock
+            // waits may hold Core, which the HID callback needs immediately.
             if resync {
                 last_resync = Instant::now();
-                core.tracked = crate::windows::onscreen_window_ids(
-                    &cfg,
-                    std::process::id(),
-                );
+                let fresh = crate::windows::onscreen_window_ids(&cfg, std::process::id());
+                tracked = merge_resync(&shared, fresh);
             }
+            let stale_due = last_stale_pass.elapsed() >= interval;
+            let thumbs_r = thumbs.read().unwrap();
+            let provisional_due = tracked.iter().any(|id| {
+                thumbs_r.get(id).is_some_and(|th| !th.confirmed && th.at.elapsed() >= SETTLE)
+            });
+            let capture = refresh_all || stale_due || provisional_due;
 
             let jobs = if capture {
                 // Only a periodic stale pass advances the interval clock. A
@@ -108,7 +87,7 @@ pub fn start(
                     last_stale_pass = Instant::now();
                 }
                 let mut jobs: Vec<Job> = Vec::new();
-                for id in core.tracked.iter() {
+                for id in &tracked {
                     match thumbs_r.get(id) {
                         None => {
                             if in_flight.lock().unwrap().insert(*id) {
@@ -130,12 +109,25 @@ pub fn start(
             } else {
                 Vec::new()
             };
-            drop(core);
+            drop(thumbs_r);
             for j in jobs {
                 let _ = tx.send(j);
             }
         }
     });
+}
+
+/// A show may complete during enumeration. Preserve its warm set and refresh
+/// request instead of overwriting it with an older CG snapshot.
+fn merge_resync(shared: &Mutex<Core>, mut fresh: Vec<u32>) -> Vec<u32> {
+    let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if core.visible || core.refresh_all || core.quick_pending || core.quick_show_dispatched {
+        fresh.extend_from_slice(&core.tracked);
+        fresh.sort_unstable();
+        fresh.dedup();
+    }
+    core.tracked = fresh;
+    core.tracked.clone()
 }
 
 fn worker(
@@ -167,5 +159,30 @@ fn worker(
             unsafe { ffi::cf_release(o.image.0) };
         }
         crate::state::dispatch_main(MainCmd::ThumbUpdated(job.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resync_preserves_new_show_windows_and_refresh_request() {
+        let shared = Mutex::new(Core::new(true));
+        {
+            let mut core = shared.lock().unwrap();
+            core.tracked = vec![1, 2];
+            core.refresh_all = true;
+        }
+        assert_eq!(merge_resync(&shared, vec![1, 3]), vec![1, 2, 3]);
+        assert!(shared.lock().unwrap().refresh_all);
+        {
+            let mut core = shared.lock().unwrap();
+            core.refresh_all = false;
+            core.visible = true;
+        }
+        assert_eq!(merge_resync(&shared, vec![1]), vec![1, 2, 3]);
+        shared.lock().unwrap().visible = false;
+        assert_eq!(merge_resync(&shared, vec![1]), vec![1], "idle resync prunes closed windows");
     }
 }
