@@ -119,7 +119,8 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   已是正向，加 `translate(0,h)+scale(1,-1)` 会把缩略图上下颠倒，
   曾致缩略图倒置 bug，已移除），只存缩略高度像素（高度 =
   `thumb_height` × 显示器 backing scale，默认 200pt × 2 = 400px，
-  1:1 显示不模糊；`thumb_px_scale` 为额外清晰度倍率，默认 1.0），
+  正常预算下 1:1 显示；多窗口时后台预览按预算缩小，选中及邻近候选
+  优先保留高清；`thumb_px_scale` 为额外清晰度倍率，默认 1.0），
   缩放用 `kCGInterpolationHigh`，原始大图立即释放。
   NSImage 缓存只在主线程持有（`thumb_ns`，按 gen 失效）。
 - **ObjC 调用注意事项**：`msg_send!` 的多参数 selector 必须用冒号形式
@@ -154,7 +155,9 @@ hjkl / 方向键 / 鼠标 多种切换方式。
 - `state.rs` — `Core`（共享状态、LRU、模式）、`MainCmd` 命令、
   事件 tap、tick 线程、主线程命令队列（CFRunLoopTimer）。
 - `overlay.rs` — 主线程 UI：无边框透明 NSWindow + NSImageView，
-  每帧合成一张 NSImage（compose），鼠标事件本地监听，show/hide/
+  内容变化时合成 NSImage（compose），选中框独立原生视图，不显示底部说明文字或窗口详情；
+  每卡片提供可访问性按钮，超量窗口采用自动跟随选择的视口。
+  鼠标事件本地监听，show/hide/
   activate/quick_switch 流程，权限检查；叠加层显隐由事件 tap 的
   ⌘ flags 变化驱动（按住展示、松开关闭），无失焦宽限期。
 - `permissions.rs` — 启动权限校验：`check()` 检测 AX/屏幕录制，
@@ -197,8 +200,9 @@ hjkl / 方向键 / 鼠标 多种切换方式。
 - 模式 2 只显示当前 Space 上前台程序的窗口；跨 Space 窗口不显示，
   也不做程序化跨 Space 切换。
 - 不显示最小化窗口（CGWindowList on-screen only）。
-- 缩略图只在窗口内容变化后按 `capture_interval` 刷新，不监听窗口
-  content 变化事件。
+- 后台缩略图按 `capture_interval` 刷新，不监听 content 变化事件；面板
+  打开时选中和邻近候选最多每 750ms、其他可见卡片最多每 3s 刷新，
+  更短的用户间隔优先，失败继续遵守退避。窗口多时在 32MiB 内分级清晰度。
 - 叠加层显示在当前聚焦窗口所在显示器上（`windows::focus_snapshot` 通过
   前台 PID + `AXFocusedWindow` 确定）；仅在无法解析聚焦窗口时回退到
   `ffi::cursor_display`，并居中于该显示器。

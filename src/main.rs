@@ -77,7 +77,7 @@ fn main() {
     );
     state::start_tap(shared.clone());
     state::start_quick_timer(shared.clone());
-    state::start_tick();
+    state::start_tick(shared.clone());
 
     unsafe {
         let app = NSApplication::sharedApplication(mtm());

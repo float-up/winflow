@@ -306,6 +306,7 @@ extern "C" {
     pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     pub fn CFStringGetTypeID() -> CFTypeID;
     pub fn CFNumberGetTypeID() -> CFTypeID;
+    pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: *const c_void);
     pub fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
@@ -356,6 +357,7 @@ pub struct CFRunLoopTimerContext {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
+    pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> i32;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
@@ -692,6 +694,10 @@ pub unsafe fn cg_image_size(img: CGImageRef) -> (usize, usize) {
 /// `target_h_px` pixels (returns +1 CGImage, or NULL on failure, plus whether
 /// the image is almost black). Darkness is a retry hint, never proof of failure.
 pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> (CGImageRef, bool) {
+    capture_window_image_budget(id, target_h_px, usize::MAX)
+}
+
+pub unsafe fn capture_window_image_budget(id: CGWindowID, target_h_px: usize, max_bytes: usize) -> (CGImageRef, bool) {
     let img = CGWindowListCreateImage(
         CGRect::null(),
         KCG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
@@ -707,9 +713,10 @@ pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> (CGIma
         return (std::ptr::null(), false);
     }
     // Bound unusually wide windows before allocating; preserve aspect ratio.
-    let scale = (target_h_px.max(1) as f64 / sh as f64).min(4096.0 / sw as f64);
-    let tw = (sw as f64 * scale).round().max(1.0) as usize;
-    let th = (sh as f64 * scale).round().max(1.0) as usize;
+    let scale = (target_h_px.max(1) as f64 / sh as f64).min(4096.0 / sw as f64)
+        .min((max_bytes as f64 / (sw as f64 * sh as f64 * 4.0)).sqrt());
+    let tw = (sw as f64 * scale).floor().max(1.0) as usize;
+    let th = (sh as f64 * scale).floor().max(1.0) as usize;
     let space = CGColorSpaceCreateDeviceRGB();
     let ctx = CGBitmapContextCreate(
         std::ptr::null_mut(),

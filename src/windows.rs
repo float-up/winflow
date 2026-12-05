@@ -239,25 +239,13 @@ fn sanitize(wins: &mut Vec<Win>, cfg: &Config) {
 
     for (i, w) in wins.iter().enumerate() {
         let empty_title = titles_available && w.title.is_empty();
-        let mut suspicious = empty_title || w.alpha < 0.98;
-        if !suspicious {
-            if let Some(group) = by_pid.get(&w.pid) {
-                for &j in group {
-                    if i == j {
-                        continue;
-                    }
-                    let o = &wins[j];
-                    let contained = o.x <= w.x + 2.0
-                        && o.y <= w.y + 2.0
-                        && o.x + o.w >= w.x + w.w - 2.0
-                        && o.y + o.h >= w.y + w.h - 2.0;
-                    if contained && (w.w * w.h) < 0.3 * (o.w * o.h) {
-                        suspicious = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let suspicious = by_pid.get(&w.pid).is_some_and(|group| group.iter().any(|&j| {
+            if i == j { return false; }
+            let o = &wins[j];
+            let contained = o.x <= w.x + 2.0 && o.y <= w.y + 2.0
+                && o.x + o.w >= w.x + w.w - 2.0 && o.y + o.h >= w.y + w.h - 2.0;
+            contained && (empty_title || w.alpha < 0.98 || w.w * w.h < 0.3 * o.w * o.h)
+        }));
         remove[i] = suspicious;
     }
     let mut remove_iter = remove.into_iter();
@@ -296,7 +284,7 @@ pub fn onscreen_window_owners(cfg: &Config, our_pid: u32) -> HashMap<u32, i32> {
 fn center_in_bounds(w: &Win, b: (f64, f64, f64, f64)) -> bool {
     let cx = w.x + w.w / 2.0;
     let cy = w.y + w.h / 2.0;
-    cx >= b.0 && cx <= b.0 + b.2 && cy >= b.1 && cy <= b.1 + b.3
+    cx >= b.0 && cx < b.0 + b.2 && cy >= b.1 && cy < b.1 + b.3
 }
 
 /// Sorted ids of the layer-0 on-screen windows on `display` (noise owners
@@ -305,13 +293,37 @@ fn center_in_bounds(w: &Win, b: (f64, f64, f64, f64)) -> bool {
 /// unavailable on modern macOS, so we fingerprint the visible window set
 /// instead.
 pub fn display_window_ids(display: (f64, f64, f64, f64)) -> Vec<u32> {
-    let mut ids: Vec<u32> = all_windows()
-        .iter()
-        .filter(|w| w.layer == 0 && !is_noise_owner(&w.owner) && center_in_bounds(w, display))
-        .map(|w| w.id)
-        .collect();
+    // Fingerprints need neither titles nor alpha; avoid allocating those strings.
+    let arr = unsafe { ffi::cg_window_list() };
+    if arr.is_null() { return Vec::new(); }
+    let mut ids = Vec::new();
+    for i in 0..unsafe { ffi::cf_array_count(arr) } {
+        let d = unsafe { ffi::cf_array_get(arr, i) } as ffi::CFDictionaryRef;
+        if d.is_null() { continue; }
+        unsafe {
+            if ffi::cf_dict_num_i32(d, ffi::kCGWindowLayer) != Some(0) { continue; }
+            let Some((x,y,w,h)) = ffi::cf_dict_bounds(d) else { continue };
+            let (cx,cy) = (x+w/2.0,y+h/2.0);
+            if cx < display.0 || cx >= display.0+display.2 || cy < display.1 || cy >= display.1+display.3 { continue; }
+            if is_noise_owner(&ffi::cf_dict_str(d, ffi::kCGWindowOwnerName).unwrap_or_default()) { continue; }
+            if let Some(id) = ffi::cf_dict_num_i32(d, ffi::kCGWindowNumber) { ids.push(id as u32); }
+        }
+    }
+    unsafe { ffi::cf_release(arr); }
     ids.sort_unstable();
     ids
+}
+
+/// List and fingerprint from one window-server snapshot.
+pub fn collect_snapshot(cfg: &Config, mode: Mode, our_pid: u32,
+    display: &(f64,f64,f64,f64), scope: Option<&AppScope>) -> (Vec<Item>, Vec<u32>) {
+    let mut wins = all_windows();
+    let mut ids: Vec<_> = wins.iter().filter(|w| w.layer == 0 && !is_noise_owner(&w.owner)
+        && center_in_bounds(w, *display)).map(|w| w.id).collect();
+    ids.sort_unstable();
+    wins.retain(|w| w.pid != our_pid as i32);
+    sanitize(&mut wins, cfg);
+    (scope_and_annotate(wins, mode, Some(display), scope, our_pid), ids)
 }
 
 /// All window ids currently managed by the window server, INCLUDING minimized
@@ -455,6 +467,7 @@ fn ax_raise_window(item: &Item) -> bool {
     if app.is_null() {
         return false;
     }
+    unsafe { ffi::AXUIElementSetMessagingTimeout(app, 0.05); }
     let mut val: ffi::CFTypeRef = std::ptr::null();
     let err =
         unsafe { ffi::AXUIElementCopyAttributeValue(app, ffi::cstr_static("AXWindows"), &mut val) };
@@ -462,6 +475,7 @@ fn ax_raise_window(item: &Item) -> bool {
         unsafe { ffi::cf_release(app) };
         return false;
     }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
     let arr = val as ffi::CFArrayRef;
     let n = unsafe { ffi::cf_array_count(arr) };
     let mut target: ffi::AXUIElementRef = std::ptr::null();
@@ -471,6 +485,7 @@ fn ax_raise_window(item: &Item) -> bool {
     // and immune to AX/CG coordinate mismatches (which otherwise confuse two
     // same-size windows of one app on different displays).
     for i in 0..n {
+        if std::time::Instant::now() >= deadline { break; }
         let el = unsafe { ffi::cf_array_get(arr, i) };
         let ax = el as ffi::AXUIElementRef;
         let mut cg_id: ffi::CGWindowID = 0;
@@ -487,8 +502,10 @@ fn ax_raise_window(item: &Item) -> bool {
     // from helper/child processes into their AXWindows list.
     if target.is_null() && !item.title.is_empty() {
         for i in 0..n {
+        if std::time::Instant::now() >= deadline { break; }
             let el = unsafe { ffi::cf_array_get(arr, i) };
             let ax = el as ffi::AXUIElementRef;
+            unsafe { ffi::AXUIElementSetMessagingTimeout(ax, 0.05); }
             if let Some(pid) = unsafe { ffi::ax_copy_pid(ax) } {
                 if pid != item.pid {
                     continue;
@@ -515,8 +532,10 @@ fn ax_raise_window(item: &Item) -> bool {
     if target.is_null() {
         let mut any_bounds: ffi::AXUIElementRef = std::ptr::null();
         for i in 0..n {
+        if std::time::Instant::now() >= deadline { break; }
             let el = unsafe { ffi::cf_array_get(arr, i) };
             let ax = el as ffi::AXUIElementRef;
+            unsafe { ffi::AXUIElementSetMessagingTimeout(ax, 0.05); }
             // If the element exposes AXPid, require it to match; otherwise
             // (attribute unavailable) accept it so existing behavior is kept.
             let pid_ok = match unsafe { ffi::ax_copy_pid(ax) } {
@@ -549,6 +568,7 @@ fn ax_raise_window(item: &Item) -> bool {
     // are process-wide and make every VSCode/Electron window surface on every
     // display. Carbon's deprecated-but-still-exported FrontWindowOnly option is
     // specifically designed to avoid that behavior.
+    if !target.is_null() { unsafe { ffi::AXUIElementSetMessagingTimeout(target, 0.05); } }
     let prefocus_ok = if !target.is_null() {
         unsafe {
             ffi::AXUIElementSetAttributeValue(app, ffi::cstr_static("AXFocusedWindow"), target)
@@ -607,7 +627,7 @@ fn ax_raise_window(item: &Item) -> bool {
 }
 
 /// Activate the app of `item`, raising the window first (AX) when possible.
-pub fn activate_item(item: &Item) {
+pub fn activate_item(item: &Item) -> bool {
     // A globally single-window app has no ambiguity about which window to
     // raise, so skip the AX round trips and activate the app directly. Apps
     // with more than one on-screen window (across all displays — e.g. one
@@ -629,7 +649,7 @@ pub fn activate_item(item: &Item) {
             if !ax_available() {
                 if let Some(app) = running_app(item.pid) {
                     unsafe {
-                        let _: bool = msg_send![&app, activateWithOptions: 3u64];
+                        return msg_send![&app, activateWithOptions: 3u64];
                     }
                 }
             }
@@ -637,15 +657,16 @@ pub fn activate_item(item: &Item) {
         // Successful multi-window activation was completed with
         // FrontWindowOnly + exact AX focus. A later process-wide activation
         // would surface same-app windows on other displays and race the target.
-        return;
+        return ax_ok;
     }
 
     // A truly single-window app has no cross-display ambiguity.
     if let Some(app) = running_app(item.pid) {
         unsafe {
-            let _: bool = msg_send![&app, activateWithOptions: 3u64];
+            return msg_send![&app, activateWithOptions: 3u64];
         }
     }
+    false
 }
 
 /// Reassert a specific multi-window target after application activation has
@@ -695,6 +716,7 @@ pub fn focus_snapshot() -> Option<FocusSnapshot> {
     if ax_available() {
         let app = unsafe { ffi::AXUIElementCreateApplication(pid) };
         if !app.is_null() {
+            unsafe { ffi::AXUIElementSetMessagingTimeout(app, 0.05); }
             let mut focused: ffi::CFTypeRef = std::ptr::null();
             let err = unsafe {
                 ffi::AXUIElementCopyAttributeValue(
@@ -774,6 +796,15 @@ mod sanitize_tests {
             alpha: 1.0,
             onscreen: true,
         }
+    }
+
+    #[test]
+    fn standalone_untitled_windows_survive_on_each_display() {
+        let mut wins=vec![win(7,1,"Title",0.0,0.0,800.0,600.0),win(7,2,"",1000.0,0.0,800.0,600.0)];
+        sanitize(&mut wins,&Config::default());
+        assert_eq!(wins.len(),2);
+        let items=scope_and_annotate(wins,Mode::Space,Some(&(1000.0,0.0,1000.0,800.0)),None,999);
+        assert_eq!(items[0].id,2); assert_eq!(items[0].n_same_pid,2);
     }
 
     #[test]

@@ -21,13 +21,13 @@ use crate::{ffi, util, windows};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSEvent,
     NSEventMask, NSEventType, NSFont, NSGraphicsContext, NSImage, NSImageView, NSImageScaling,
     NSScreen, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{NSAttributedString, NSDictionary, NSObject, NSPoint, NSRect, NSString, NSSize};
+use objc2_foundation::{NSAttributedString, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect, NSString, NSSize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -43,6 +43,13 @@ pub struct AppInner {
     panel: ffi::MainThreadPtr,
     /// Retained NSImageView* (content view of `panel`).
     image_view: ffi::MainThreadPtr,
+    selection_view: ffi::MainThreadPtr,
+    content_dirty: bool,
+    icons: HashMap<i32, ffi::MainThreadPtr>,
+    labels: HashMap<u32, (String, i64, String)>,
+    compose_count: u64,
+    ax_cards: Vec<ffi::MainThreadPtr>,
+    ax_signature: Vec<(u32, String, i64, i64, i64, i64)>,
     /// Retained local event monitor.
     _monitor: ffi::MainThreadPtr,
     /// window id -> (thumb gen, retained NSImage*).
@@ -79,8 +86,6 @@ pub struct AppInner {
     /// Fingerprint of the display's visible windows (for desktop-change
     /// detection while the overlay is visible).
     last_window_ids: Vec<u32>,
-    /// Transient hint drawn in the overlay (tag feedback / first-`p` cue).
-    hint: Option<(String, Instant)>,
     show_gen: u64,
     pending_show: Option<(Mode, bool)>,
     suspension: crate::lifecycle::Suspension,
@@ -120,9 +125,6 @@ const ACTIVATE_GRACE: std::time::Duration = std::time::Duration::from_millis(200
 /// this window the list is reused after checking focus and app membership.
 const COLLECT_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// How long tag feedback / hint text stays visible in the overlay.
-const HINT_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// How often to re-fingerprint the overlay display's visible windows to detect
 /// a desktop change while the overlay is up. The old per-tick (150ms) check
 /// re-enumerated + string-parsed the whole CG window list on every tick.
@@ -151,6 +153,13 @@ pub fn init_app(cfg: Config, shared: Arc<Mutex<Core>>, thumbs: Arc<RwLock<ThumbC
         cfg,
         panel: ffi::MainThreadPtr(std::ptr::null_mut()),
         image_view: ffi::MainThreadPtr(std::ptr::null_mut()),
+        selection_view: ffi::MainThreadPtr(std::ptr::null_mut()),
+        content_dirty: true,
+        icons: HashMap::new(),
+        labels: HashMap::new(),
+        compose_count: 0,
+        ax_cards: Vec::new(),
+        ax_signature: Vec::new(),
         _monitor: ffi::MainThreadPtr(std::ptr::null_mut()),
         thumb_ns: HashMap::new(),
         prev_app_pid: None,
@@ -169,7 +178,6 @@ pub fn init_app(cfg: Config, shared: Arc<Mutex<Core>>, thumbs: Arc<RwLock<ThumbC
         last_fingerprint: Instant::now(),
         display_id: 0,
         last_window_ids: Vec::new(),
-        hint: None,
         show_gen: 0,
         pending_show: None,
         suspension: crate::lifecycle::Suspension::default(),
@@ -227,6 +235,7 @@ pub fn set_capture_interval(secs: u64) {
             core.capture_interval_ms = ms;
         }
     }
+    crate::capture::wake();
     util::log(&format!("thumbnail capture interval -> {}s", ms / 1000));
 }
 
@@ -241,21 +250,34 @@ impl AppInner {
             MainCmd::Show(m, require_cmd_held) => self.show(m, require_cmd_held),
             MainCmd::ShowReady(d) => self.finish_show(d),
             MainCmd::Redraw => self.redraw(),
-            MainCmd::Activate(i) => self.activate(i),
-            MainCmd::Refocus(item, gen) => {
-                if self.activation_gen == gen {
+            MainCmd::ActivateWindow(id) => {
+                let idx = { let c=self.shared.lock().unwrap(); if c.visible { c.items.iter().position(|it| it.id == id) } else { None } };
+                if let Some(idx) = idx { self.activate(idx); } else { self.hide(false); }
+            }
+            MainCmd::ShowInteraction(mode, generation) => {
+                let valid = { let c = self.shared.lock().unwrap(); c.interaction_gen == generation && c.quick_pending && c.cmd_held };
+                if valid { self.show(mode, true); }
+            }
+            MainCmd::Refocus(item, gen, input_gen) => {
+                if self.activation_gen == gen && crate::state::INPUT_GEN.load(std::sync::atomic::Ordering::Relaxed) == input_gen {
                     windows::refocus_item(&item);
                 }
             }
-            MainCmd::QuickSwitch(m) => self.quick_switch(m),
+            MainCmd::QuickSwitch(m, nav) => self.quick_switch(m, nav),
             MainCmd::Hide => self.hide(true),
+            MainCmd::CancelInteraction(generation) => {
+                let current=self.shared.lock().unwrap().interaction_gen;
+                if current==generation { self.hide(true); }
+            }
             MainCmd::ThumbUpdated(id) => {
                 if let Some((_, p)) = self.thumb_ns.remove(&id) {
                     unsafe { ffi::cf_release(p.get() as *const c_void) };
                 }
                 // Don't recompose here: a burst of thumbnails would trigger N
                 // full redraws. Coalesce into the next tick.
-                self.thumb_dirty = true;
+                let displayed = { let c=self.shared.lock().unwrap(); c.visible && c.items.iter().enumerate().any(|(i,it)| it.id==id && c.layout.as_ref().is_some_and(|l|l.card_visible(i))) };
+                self.thumb_dirty |= displayed;
+                self.content_dirty |= displayed;
             }
             MainCmd::ToggleTag(id) => self.toggle_tag(id),
             MainCmd::ActivateTag(n) => self.activate_tag(n),
@@ -295,8 +317,6 @@ impl AppInner {
         let interaction_gen = self.shared.lock().unwrap().interaction_gen;
         self.ensure_panel();
         self.warn_permissions();
-        // A fresh overlay starts without a stale hint from a previous session.
-        self.hint = None;
         // The overlay re-collects the window set below; drop any stale
         // quick-switch cache so a later quick tap re-enumerates fresh.
         self.collect_cache = None;
@@ -304,7 +324,9 @@ impl AppInner {
         // window. Mouse position is only a fallback when no focused window can
         // be resolved (e.g. Finder's bare desktop). This keeps keyboard intent
         // stable when the pointer drifts onto another monitor.
-        let focus = windows::focus_snapshot();
+        let focus = if self.shared.lock().unwrap().visible {
+            self.prev_app_pid.map(|pid| windows::FocusSnapshot { pid, window_id: self.front_window, display_id: Some(self.display_id) })
+        } else { windows::focus_snapshot() };
         let front_pid = focus.map(|f| f.pid);
         let focused_window = focus.and_then(|f| f.window_id);
         self.display_id = focus
@@ -337,8 +359,8 @@ impl AppInner {
         let our_pid = std::process::id();
         std::thread::spawn(move || {
             let dbounds = unsafe { ffi::display_bounds(display_id) };
-            let last_window_ids = dbounds.map(windows::display_window_ids).unwrap_or_default();
-            let items = windows::collect(&cfg, mode, our_pid, dbounds.as_ref(), app_scope.as_ref());
+            let (items, last_window_ids) = dbounds.map(|b| windows::collect_snapshot(
+                &cfg, mode, our_pid, &b, app_scope.as_ref())).unwrap_or_default();
             let front_window = focused_window
                 .filter(|id| items.iter().any(|i| i.id == *id))
                 .or_else(|| {
@@ -440,8 +462,11 @@ impl AppInner {
                 return;
             }
             core.selection = 0;
+            let pending = std::mem::take(&mut core.pending_nav);
+            for dir in pending { core.nav_dir(dir); }
             core.hover = None;
             core.visible = true;
+            core.cancelled = false;
             // The overlay is up: end the quick-tap window (the overlay is
             // dismissed by releasing ⌘; see the event-tap flags handler).
             core.quick_pending = false;
@@ -472,19 +497,12 @@ impl AppInner {
         };
         self.display_id = display;
         let dbounds = unsafe { ffi::display_bounds(display) };
-        let before = dbounds.map(windows::display_window_ids).unwrap_or_default();
-        if let Some(scope) = &mut self.app_scope {
-            scope.refresh(mtm());
-        }
-        let items = windows::collect(
-            &self.cfg,
-            mode,
-            std::process::id(),
-            dbounds.as_ref(),
-            self.app_scope.as_ref(),
-        );
-        let after = dbounds.map(windows::display_window_ids).unwrap_or_default();
-        if before != after { return false; }
+        if let Some(scope) = &mut self.app_scope { scope.refresh(mtm()); }
+        let Some(bounds) = dbounds else { return false };
+        let (items, fingerprint) = windows::collect_snapshot(&self.cfg, mode,
+            std::process::id(), &bounds, self.app_scope.as_ref());
+        let after = windows::display_window_ids(bounds);
+        if fingerprint != after { return false; }
         // The freshly collected list is in CG order (front-to-back); capture
         // the frontmost window of the front app BEFORE any MRU reorder.
         self.front_window = self
@@ -505,6 +523,7 @@ impl AppInner {
 
     /// Order `core.items` (selection/active/MRU) and rebuild layout rects.
     fn layout_items(&mut self, sel: Option<u32>) {
+        self.content_dirty = true;
         let (sw, sh) = self.screen_size();
         let mut core = self.shared.lock().unwrap();
         let mru = core.mru.clone();
@@ -521,9 +540,14 @@ impl AppInner {
         let restore = restore && self.transition.is_none() && !self.suspension.paused();
         let was_visible = {
             let mut core = self.shared.lock().unwrap();
-            if !core.visible {
-                return;
+            // A completed older quick switch must not erase a newly pressed hotkey.
+            if restore || !core.quick_pending {
+                core.cancelled = true;
+                core.quick_pending = false;
+                core.quick_show_dispatched = false;
+                core.pending_nav.clear();
             }
+            if !core.visible { return; }
             core.visible = false;
             core.hover = None;
             persist_mru(&mut core);
@@ -533,18 +557,21 @@ impl AppInner {
             return;
         }
         self.scroll_acc = 0.0;
+        self.content_dirty = true;
         if self.initialized {
             unsafe {
                 let win = &*(self.panel.get() as *const NSWindow);
                 let _: () = msg_send![&*win, orderOut: None::<&NSObject>];
+                let view=&*(self.image_view.get() as *const NSImageView);
+                let _: () = msg_send![view, setImage: None::<&NSImage>];
             }
         }
         if restore {
             if let Some(pid) = self.prev_app_pid.take() {
-                if let Some(app) = windows::running_app(pid) {
-                    unsafe {
-                        let _: bool = msg_send![&app, activateWithOptions: 2u64];
-                    }
+                let original = { let c=self.shared.lock().unwrap(); c.items.iter().find(|it| Some(it.id)==self.front_window && it.pid==pid).cloned() };
+                if let Some(item)=original { windows::activate_item(&item); }
+                else if let Some(app) = windows::running_app(pid) {
+                    unsafe { let _: bool = msg_send![&app, activateWithOptions: 2u64]; }
                 }
             }
         } else {
@@ -573,6 +600,13 @@ impl AppInner {
 
     /// Activate a window (by item) and update the two-window toggle state.
     fn activate_item(&mut self, item: Item) {
+        let input_gen = crate::state::INPUT_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        if !windows::activate_item(&item) {
+            self.set_hint("无法激活该窗口，请稍后重试".into());
+            let held = self.shared.lock().unwrap().cmd_held;
+            if held { self.redraw(); } else { self.hide(true); }
+            return;
+        }
         {
             let mut core = self.shared.lock().unwrap();
             let active = core.active;
@@ -590,7 +624,7 @@ impl AppInner {
         self.last_activate = Some(Instant::now());
         self.activation_gen = self.activation_gen.wrapping_add(1);
         let gen = self.activation_gen;
-        windows::activate_item(&item);
+
 
         // VSCode/Electron may asynchronously restore its previously focused
         // window just after the app comes front, overwriting the exact AX target
@@ -601,9 +635,9 @@ impl AppInner {
             let retry = item.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                crate::state::dispatch_main(MainCmd::Refocus(retry.clone(), gen));
+                crate::state::dispatch_main(MainCmd::Refocus(retry.clone(), gen, input_gen));
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                crate::state::dispatch_main(MainCmd::Refocus(retry, gen));
+                crate::state::dispatch_main(MainCmd::Refocus(retry, gen, input_gen));
             });
         }
         self.hide(false);
@@ -617,12 +651,14 @@ impl AppInner {
     /// own activation guards against the asynchronous `activateWithOptions`
     /// (the frontmost query lags briefly and would otherwise be misread as an
     /// external switch).
-    fn quick_switch(&mut self, mode: Mode) {
+    fn quick_switch(&mut self, mode: Mode, nav: Vec<layout::Dir>) {
         self.show_gen = self.show_gen.wrapping_add(1);
         self.pending_show = None;
         if self.suspension.paused() { return; }
         if self.transition.is_some() || self.environment_check { self.collect_cache = None; }
-        let focus = windows::focus_snapshot();
+        let focus = if self.shared.lock().unwrap().visible {
+            self.prev_app_pid.map(|pid| windows::FocusSnapshot { pid, window_id: self.front_window, display_id: Some(self.display_id) })
+        } else { windows::focus_snapshot() };
         let front_pid = focus.map(|f| f.pid);
         let app_scope = if mode == Mode::App {
             front_pid.and_then(|pid| windows::AppScope::for_pid(pid, mtm()))
@@ -632,6 +668,7 @@ impl AppInner {
         let display = focus
             .and_then(|f| f.display_id)
             .unwrap_or_else(|| unsafe { ffi::cursor_display() });
+        self.display_id=display;
         // Reuse a recent collect for the same display/mode/app membership so a rapid A↔B
         // toggle doesn't re-enumerate + sanitize the full CG window list on
         // every tap. Stale caches fall back to a fresh collect.
@@ -727,14 +764,24 @@ impl AppInner {
         //     "quick switch -> [{}] {} (mode={:?} active={:?} front={:?} recent={} current={} prev={:?})",
         //     target.pid, target.owner, mode, active, front, recent, current, prev
         // ));
+        let target = if nav.is_empty() { target } else {
+            let mru = self.shared.lock().unwrap().mru.clone();
+            order_items(&mut items, &mru, Some(target.id), Some(current));
+            let (sw, sh) = self.screen_size();
+            let grid = layout::compute(&items, sw, sh, &self.cfg);
+            let mut index = 0;
+            for dir in nav { index = grid.nav(index, dir, true); }
+            items[index].clone()
+        };
         self.activate_item(target);
     }
 
     // ---------- tags (quick entries) ----------
 
-    /// Show a transient hint in the overlay (auto-expires after HINT_DURATION).
+    /// Keep operational feedback in diagnostics, without overlay footer text.
     fn set_hint(&mut self, text: String) {
-        self.hint = Some((text, Instant::now() + HINT_DURATION));
+        self.content_dirty = true;
+        util::log(&text);
     }
 
     /// Double-`p` on the selected window: add its quick-entry tag, or remove
@@ -813,7 +860,11 @@ impl AppInner {
 
     fn redraw(&mut self) {
         let (items, layout, selection, visible) = {
-            let core = self.shared.lock().unwrap();
+            let mut core = self.shared.lock().unwrap();
+            let selection = core.selection;
+            if let Some(l) = &mut core.layout {
+                if l.ensure_visible(selection) { self.content_dirty = true; }
+            }
             (
                 core.items.clone(),
                 core.layout.clone(),
@@ -826,11 +877,20 @@ impl AppInner {
         }
         let Some(layout) = layout else { return };
 
-        let (img, (w, h)) = self.compose(&items, &layout, selection);
-        dump_image_once(&img, w, h);
+        let (w,h) = (layout.total_w, layout.total_h);
+        if self.content_dirty {
+            let (img, _) = self.compose(&items, &layout, usize::MAX);
+            dump_image_once(&img, w, h);
+            unsafe {
+                let iv = &*(self.image_view.get() as *const NSImageView);
+                let _: () = msg_send![iv, setImage: &*img];
+            }
+            self.rebuild_accessibility(&items, &layout);
+            self.content_dirty = false;
+        }
+        self.update_selection(&items, &layout, selection);
+        crate::capture::wake();
         unsafe {
-            let iv = &*(self.image_view.get() as *const NSImageView);
-            let _: () = msg_send![&*iv, setImage: &*img];
             let win = &*(self.panel.get() as *const NSWindow);
             let cur: NSRect = msg_send![&*win, frame];
             let (fx, fy, fw, fh) = self.target_screen_frame();
@@ -860,38 +920,52 @@ impl AppInner {
         layout: &layout::Layout,
         selection: usize,
     ) -> (Retained<NSImage>, (f64, f64)) {
+        self.compose_count += 1;
         let w = layout.total_w;
         let h = layout.total_h;
         // Tag slots (window id -> tag number), copied out of the shared Core.
         let tags = self.shared.lock().unwrap().tags;
 
         // Build / refresh cached NSImage thumbnails (converted from CGImage).
-        // Hold the thumbnail read lock once for the whole loop instead of
-        // acquiring/releasing it per item (N items = 1 lock, not N).
-        let mut ns_ptrs: Vec<Option<*const c_void>> = Vec::with_capacity(items.len());
-        let mut thumbs = self.thumbs.write().unwrap();
-        let now = Instant::now();
-        for it in items {
-            if let Some(th) = thumbs.get_mut(&it.id) { th.used = now; }
-            let info = thumbs.get(&it.id).filter(|th| th.pid == it.pid).map(|th| (th.gen, th.image));
-            match info {
-                Some((gen, cg)) => {
-                    let need = match self.thumb_ns.get(&it.id) {
-                        Some((g, _)) => *g != gen,
-                        None => true,
-                    };
-                    if need {
-                        let ns = build_ns_image(cg.0);
-                        if let Some(old) = self.thumb_ns.insert(it.id, (gen, ffi::MainThreadPtr(Retained::into_raw(ns) as *mut c_void))) {
-                            unsafe { ffi::cf_release(old.1.get() as *const c_void) };
-                        }
+        // Retain a short CG snapshot under the cache lock; AppKit conversion
+        // and drawing happen after releasing it.
+        let snapshots = {
+            let mut thumbs = self.thumbs.write().unwrap();
+            let now = Instant::now();
+            items.iter().enumerate().map(|(i,it)| {
+                if !layout.card_visible(i) { return None; }
+                let th = thumbs.get_mut(&it.id).filter(|th| th.pid == it.pid)?;
+                th.used = now;
+                unsafe { ffi::CFRetain(th.image.0); }
+                Some((th.gen, BorrowedImage(th.image.0)))
+            }).collect::<Vec<_>>()
+        };
+        let mut ns_ptrs = Vec::with_capacity(items.len());
+        for (it, snapshot) in items.iter().zip(snapshots) {
+            if let Some((gen, cg)) = snapshot {
+                if self.thumb_ns.get(&it.id).is_none_or(|(g,_)| *g != gen) {
+                    let ns = build_ns_image(cg.0);
+                    if let Some((_, old)) = self.thumb_ns.insert(it.id, (gen, ffi::MainThreadPtr(Retained::into_raw(ns).cast()))) {
+                        unsafe { ffi::cf_release(old.get()); }
                     }
-                    ns_ptrs.push(self.thumb_ns.get(&it.id).map(|(_, p)| p.get() as *const c_void));
                 }
-                None => ns_ptrs.push(None),
+                ns_ptrs.push(self.thumb_ns.get(&it.id).map(|(_,p)| p.get() as *const c_void));
+            } else { ns_ptrs.push(None); }
+        }
+        for (i,it) in items.iter().enumerate() {
+            if layout.card_visible(i) && !self.icons.contains_key(&it.pid) {
+                if let Some(app) = windows::running_app(it.pid) {
+                    let icon: Option<Retained<NSImage>> = unsafe { msg_send![&app, icon] };
+                    if let Some(icon) = icon { self.icons.insert(it.pid, ffi::MainThreadPtr(Retained::into_raw(icon).cast())); }
+                }
             }
         }
-        drop(thumbs);
+        let ids: HashSet<_> = items.iter().map(|it| it.id).collect();
+        self.labels.retain(|id,_|ids.contains(id));
+        let pids: HashSet<_> = items.iter().map(|it| it.pid).collect();
+        self.icons.retain(|pid,p| {
+            if pids.contains(pid) { true } else { unsafe { ffi::cf_release(p.get()); } false }
+        });
 
         let img: Retained<NSImage> =
             unsafe { msg_send![NSImage::alloc(), initWithSize: NSSize::new(w, h)] };
@@ -918,7 +992,7 @@ impl AppInner {
             let _: () = msg_send![&path, fill];
 
             if items.is_empty() {
-                let t = util::ns_string(if self.transition.is_some() { "正在更新窗口…" } else { "No windows here" });
+                let t = util::ns_string(if self.transition.is_some() { "正在更新窗口…" } else { "当前桌面没有可切换窗口" });
                 let font = NSFont::boldSystemFontOfSize(14.0);
                 let col = NSColor::colorWithCalibratedWhite_alpha(0.8, 1.0);
                 let attrs = dict2(&*font_key(), &*font, &*color_key(), &*col);
@@ -935,6 +1009,7 @@ impl AppInner {
             }
 
             for (i, item) in items.iter().enumerate() {
+                if !layout.card_visible(i) { continue; }
                 let r = &layout.rects[i];
                 let is_sel = i == selection;
 
@@ -1017,21 +1092,23 @@ impl AppInner {
                 let _: () = msg_send![&card_path, setLineWidth: 1.0];
                 let _: () = msg_send![&card_path, stroke];
 
-                draw_label(item, r, is_sel);
-
-                // Selection ring around the whole card (thumbnail + title).
-                if is_sel {
-                    let c = NSColor::colorWithSRGBRed_green_blue_alpha(0.30, 0.60, 1.0, 1.0);
-                    let _: () = msg_send![&c, setStroke];
-                    let sel_path: Retained<NSBezierPath> = msg_send![
-                        NSBezierPath::class(),
-                        bezierPathWithRoundedRect: card,
-                        xRadius: 12.0,
-                        yRadius: 12.0
-                    ];
-                    let _: () = msg_send![&sel_path, setLineWidth: 3.0];
-                    let _: () = msg_send![&sel_path, stroke];
+                if let Some(icon) = self.icons.get(&item.pid) {
+                    let icon = &*(icon.get() as *const NSImage);
+                    let _: () = msg_send![icon, drawInRect: NSRect::new(NSPoint::new(r.label.x+6.0, r.label.y+4.0), NSSize::new(16.0,16.0)),
+                        fromRect: NSRect::ZERO, operation: NSCompositingOperation::SourceOver, fraction: 1.0];
                 }
+                let mut text_rect = *r;
+                text_rect.label.x += 22.0;
+                text_rect.label.w -= 22.0;
+                let title=if item.title.is_empty() { &item.owner } else { &item.title };
+                let width=(text_rect.label.w-16.0).max(0.0) as i64;
+                let cached=self.labels.entry(item.id).or_insert_with(||(String::new(),-1,String::new()));
+                if cached.0 != *title || cached.1 != width {
+                    let font=NSFont::boldSystemFontOfSize(13.0);
+                    let color=NSColor::whiteColor();
+                    *cached=(title.clone(),width,fit_label_middle(title,width as f64,&font,&color));
+                }
+                draw_label(&cached.2, &text_rect, is_sel);
 
                 // Tag badge: a numbered amber pill at the thumbnail's top-right
                 // corner. Purely a visual mark — tags never affect ordering,
@@ -1067,40 +1144,55 @@ impl AppInner {
                 }
             }
 
-            // Transient hint (tag feedback / first-`p` cue) in the bottom
-            // padding, auto-expired by tick.
-            if let Some((text, until)) = &self.hint {
-                if Instant::now() < *until {
-                    let t = util::ns_string(text);
-                    let font = NSFont::systemFontOfSize(12.0);
-                    let col = NSColor::colorWithCalibratedWhite_alpha(0.95, 0.98);
-                    let attrs = dict2(&*font_key(), &*font, &*color_key(), &*col);
-                    let at: Retained<NSAttributedString> = msg_send![
-                        NSAttributedString::alloc(),
-                        initWithString: &*t,
-                        attributes: &*attrs
-                    ];
-                    let sz: NSSize = msg_send![&*at, size];
-                    let pw = sz.width + 22.0;
-                    let ph = 18.0; // fits inside the 20pt bottom padding
-                    let px = (w - pw) / 2.0;
-                    let py = 2.0;
-                    let pill: Retained<NSBezierPath> = msg_send![
-                        NSBezierPath::class(),
-                        bezierPathWithRoundedRect: NSRect::new(NSPoint::new(px, py), NSSize::new(pw, ph)),
-                        xRadius: 9.0,
-                        yRadius: 9.0
-                    ];
-                    let pcol = NSColor::colorWithCalibratedWhite_alpha(0.0, 0.45);
-                    let _: () = msg_send![&pcol, setFill];
-                    let _: () = msg_send![&pill, fill];
-                    let _: () = msg_send![&*at, drawAtPoint: NSPoint::new(px + 11.0, py + (ph - sz.height) / 2.0)];
-                }
-            }
-
             let _: () = msg_send![&*img, unlockFocus];
         }
         (img, (w, h))
+    }
+
+    fn rebuild_accessibility(&mut self, items: &[Item], layout: &layout::Layout) {
+        let signature=items.iter().zip(&layout.rects).map(|(it,r)| (it.id,format!("{} — {}",it.owner,it.title),r.label.x as i64,r.label.y as i64,r.thumb.w as i64,r.thumb.h as i64)).collect::<Vec<_>>();
+        if signature == self.ax_signature { return; }
+        self.ax_signature=signature;
+        unsafe {
+            for p in self.ax_cards.drain(..) {
+                let obj = &*(p.get() as *const AnyObject);
+                let _: () = msg_send![obj, removeFromSuperview];
+                ffi::cf_release(p.get());
+            }
+            let parent = &*(self.image_view.get() as *const NSImageView);
+            let _: () = msg_send![parent, setAccessibilityElement: false];
+            for (i,it) in items.iter().enumerate() {
+                let r = &layout.rects[i];
+                let button = objc2_app_kit::NSButton::new(mtm());
+                let _: () = msg_send![&button, setFrame: NSRect::new(NSPoint::new(r.label.x,r.label.y), NSSize::new(r.thumb.w,r.thumb.h+r.label.h))];
+                let _: () = msg_send![&button, setTransparent: true];
+                let _: () = msg_send![&button, setTag: it.id as isize];
+                let label = util::ns_string(&format!("{} — {}",it.owner,it.title));
+                let _: () = msg_send![&button, setAccessibilityLabel: &*label];
+                let _: () = msg_send![&button, setToolTip: &*label];
+                let _: () = msg_send![&button, setTarget: accessibility_target()];
+                let _: () = msg_send![&button, setAction: objc2::sel!(chooseWindow:)];
+                let _: () = msg_send![parent, addSubview: &*button];
+                self.ax_cards.push(ffi::MainThreadPtr(Retained::into_raw(button).cast()));
+            }
+        }
+    }
+
+    fn update_selection(&mut self, items: &[Item], layout: &layout::Layout, selection: usize) {
+        unsafe {
+            let ring = &*(self.selection_view.get() as *const AnyObject);
+            let selected = items.get(selection);
+            let _: () = msg_send![ring, setHidden: selected.is_none()];
+            if let Some(r) = layout.rects.get(selection) {
+                let _: () = msg_send![ring, setFrame: NSRect::new(NSPoint::new(r.label.x,r.label.y), NSSize::new(r.thumb.w,r.thumb.h+r.label.h))];
+            }
+            for p in &self.ax_cards {
+                let button = &*(p.get() as *const AnyObject);
+                let id: isize = msg_send![button, tag];
+                let value = if selected.is_some_and(|it| it.id as isize == id) { "已选中" } else { "" };
+                let _: () = msg_send![button, setAccessibilityValue: &*util::ns_string(value)];
+            }
+        }
     }
 
     // ---------- mouse ----------
@@ -1110,6 +1202,8 @@ impl AppInner {
         if !visible {
             return;
         }
+        let window: Option<Retained<NSWindow>> = unsafe { msg_send![event, window] };
+        if window.as_ref().is_none_or(|w| Retained::as_ptr(w).cast::<c_void>() != self.panel.get()) { return; }
         match event.r#type() {
             NSEventType::LeftMouseDown | NSEventType::RightMouseDown => {
                 let p = event.locationInWindow();
@@ -1128,11 +1222,11 @@ impl AppInner {
                 {
                     let mut core = self.shared.lock().unwrap();
                     let hit = core.layout.as_ref().and_then(|l| l.hit(p.x, p.y));
-                    if core.hover != hit {
+                    if core.hover != hit || hit.is_some_and(|i| core.selection != i) {
                         core.hover = hit;
                         // Hovering a thumbnail moves the selection, exactly
                         // like keyboard navigation: the blue box follows the
-                        // mouse (with the slide animation), and release/click
+                        // mouse immediately, and release/click
                         // acts on the hovered window.
                         if let Some(i) = hit {
                             core.selection = i;
@@ -1164,20 +1258,33 @@ impl AppInner {
         }
     }
 
+    fn refresh_visible_windows(&mut self) -> bool {
+        let (old, old_layout, selected, mode) = {
+            let c=self.shared.lock().unwrap();
+            (c.items.clone(),c.layout.clone(),c.items.get(c.selection).map(|it|it.id),c.mode)
+        };
+        let Some(bounds)= (unsafe {ffi::display_bounds(self.display_id)}) else {return false};
+        if let Some(scope)=&mut self.app_scope {scope.refresh(mtm());}
+        let (mut items,ids)=windows::collect_snapshot(&self.cfg,mode,std::process::id(),&bounds,self.app_scope.as_ref());
+        if ids != windows::display_window_ids(bounds) { return false; }
+        let ranks:HashMap<_,_>=old.iter().enumerate().map(|(i,it)|(it.id,i)).collect();
+        items.sort_by_key(|it| ranks.get(&it.id).copied().unwrap_or(usize::MAX));
+        let layout=old_layout.map(|l|l.reconcile(&old,&items));
+        {
+            let mut c=self.shared.lock().unwrap();
+            c.selection=selected.and_then(|id|items.iter().position(|it|it.id==id)).unwrap_or(c.selection.min(items.len().saturating_sub(1)));
+            c.items=items; c.layout=layout; c.hover=None; c.refresh_all=true;
+        }
+        self.last_window_ids=ids;
+        self.content_dirty=true;
+        self.redraw();
+        true
+    }
+
     // ---------- periodic tick ----------
 
     fn tick(&mut self) {
         let visible = { self.shared.lock().unwrap().visible };
-        // Expire transient hints so they don't linger forever while ⌘ is held
-        // with no further interaction (redraw once to clear the drawn text).
-        if let Some((_, until)) = &self.hint {
-            if Instant::now() >= *until {
-                self.hint = None;
-                if visible {
-                    self.redraw();
-                }
-            }
-        }
         if !self.suspension.paused() && (visible || self.environment_check || self.transition.is_some()) {
             let interval = if self.transition.is_some() { std::time::Duration::from_millis(100) }
                 else { FINGERPRINT_INTERVAL };
@@ -1189,8 +1296,11 @@ impl AppInner {
                 }
                 if let Some(b) = unsafe { ffi::display_bounds(self.display_id) } {
                     let ids = windows::display_window_ids(b);
+                    let space_notification = self.environment_check;
                     self.environment_check = false;
                     if ids != self.last_window_ids && self.transition.is_none() {
+                        let overlap = ids.iter().any(|id| self.last_window_ids.contains(id));
+                        if visible && !space_notification && overlap && self.refresh_visible_windows() { return; }
                         self.begin_transition();
                     }
                     let settled = self.transition.as_mut().is_some_and(|t| t.observe(&ids, Instant::now()));
@@ -1244,6 +1354,7 @@ impl AppInner {
     }
 
     fn begin_transition(&mut self) {
+        self.content_dirty = true;
         self.show_gen = self.show_gen.wrapping_add(1);
         self.collect_cache = None;
         self.transition = Some(crate::lifecycle::StableSet::new(Instant::now()));
@@ -1265,6 +1376,7 @@ impl AppInner {
                 core.hover = None;
             }
         }
+        crate::capture::wake();
         self.redraw();
     }
 
@@ -1277,6 +1389,7 @@ impl AppInner {
             self.environment_check = true;
             self.thumbs.write().unwrap().invalidate(self.suspension.paused());
             self.shared.lock().unwrap().refresh_all = true;
+            crate::capture::wake();
             // Any collection in progress is untrusted, even in the same mode.
             self.show_gen = self.show_gen.wrapping_add(1);
             if self.pending_show.is_some() { self.begin_transition(); }
@@ -1335,6 +1448,19 @@ impl AppInner {
             let _: () = msg_send![&iv, setImageScaling: NSImageScaling::ScaleNone];
             let _: () = msg_send![&win, setContentView: &*iv];
 
+            // Separate native ring: navigation does not re-rasterize cards.
+            let ring: objc2::rc::Allocated<AnyObject> = msg_send![objc2::runtime::AnyClass::get(c"NSBox").unwrap(), alloc];
+            let ring: Retained<AnyObject> = msg_send![ring, initWithFrame: NSRect::ZERO];
+            let _: () = msg_send![&ring, setBoxType: 4usize]; // NSBoxCustom
+            let _: () = msg_send![&ring, setTitlePosition: 0usize];
+            let _: () = msg_send![&ring, setBorderType: 1usize];
+            let _: () = msg_send![&ring, setBorderWidth: 3.0f64];
+            let _: () = msg_send![&ring, setCornerRadius: 12.0f64];
+            let _: () = msg_send![&ring, setFillColor: &*NSColor::clearColor()];
+            let _: () = msg_send![&ring, setBorderColor: &*NSColor::keyboardFocusIndicatorColor()];
+            let _: () = msg_send![&ring, setAccessibilityElement: false];
+            let _: () = msg_send![&iv, addSubview: &*ring];
+            self.selection_view = ffi::MainThreadPtr(Retained::into_raw(ring).cast());
             // Local monitor: mouse events only (keys are handled by the tap).
             // Only swallow events while the overlay is visible; otherwise pass
             // them through so other app UI (e.g. the settings panel) stays
@@ -1348,13 +1474,16 @@ impl AppInner {
             let shared = self.shared.clone();
             let blk: RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent> =
                 RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
-                    let visible = shared.lock().unwrap().visible;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let visible = shared.lock().unwrap_or_else(|e| e.into_inner()).visible;
                     if !visible {
                         return event.as_ptr();
                     }
                     let e: &NSEvent = event.as_ref();
                     with_app(|a| a.handle_mouse(e));
                     std::ptr::null_mut() // swallow: the overlay handles the mouse
+                    }));
+                    outcome.unwrap_or(std::ptr::null_mut())
                 });
             let mon: Option<Retained<AnyObject>> = msg_send![
                 NSEvent::class(),
@@ -1429,6 +1558,107 @@ impl AppInner {
         }
         None
     }
+}
+
+/// Offscreen AppKit smoke check with synthetic windows; never installs a tap,
+/// captures another app, orders a window front, or changes focus.
+#[cfg(debug_assertions)]
+pub fn render_smoke(path: &std::path::Path) {
+    let _app = NSApplication::sharedApplication(mtm());
+    let cfg=Config::default();
+    let shared=Arc::new(Mutex::new(Core::new(true)));
+    init_app(cfg.clone(),shared.clone(),Arc::new(RwLock::new(ThumbCache::new())));
+    {
+        let mut c=shared.lock().unwrap();
+        c.items=(1..=6).map(|id| Item { id,pid:std::process::id() as i32,owner:"winflow".into(),
+            title:format!("项目 {id} — 长标题窗口识别测试 — workspace"),aspect:1.6,
+            x:0.0,y:0.0,w:800.0,h:500.0,n_same_pid:6 }).collect();
+        c.layout=Some(layout::compute(&c.items,1280.0,800.0,&cfg));
+        c.visible=true;
+    }
+    with_app(|a| {
+        a.ensure_panel();
+        a.redraw();
+        a.shared.lock().unwrap().selection=3;
+        a.redraw();
+        assert_eq!(a.compose_count,1,"selection must reuse the rasterized cards");
+        let started=Instant::now();
+        for index in 0..120 {a.shared.lock().unwrap().selection=index%6;a.redraw();}
+        assert_eq!(a.compose_count,1);
+        println!("120 selection updates: {:?}; grid compositions: {}",started.elapsed(),a.compose_count);
+        a.shared.lock().unwrap().selection=3;a.redraw();
+        assert_eq!(a.ax_cards.len(),6);
+        // Exercise the retained CGImage -> NSImage path with generated pixels.
+        unsafe {
+            let space=ffi::CGColorSpaceCreateDeviceRGB();
+            let ctx=ffi::CGBitmapContextCreate(std::ptr::null_mut(),320,200,8,320*4,space,1 | (4<<12));
+            assert!(!ctx.is_null());
+            let bytes=std::slice::from_raw_parts_mut(ffi::CGBitmapContextGetData(ctx).cast::<u8>(),320*200*4);
+            for (i,pixel) in bytes.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[(i%320) as u8,((i/320)%200) as u8,100,255]);
+            }
+            let image=ffi::CGBitmapContextCreateImage(ctx);
+            assert!(!image.is_null());
+            ffi::CGContextRelease(ctx);ffi::CGColorSpaceRelease(space);
+            let now=Instant::now();
+            a.thumbs.write().unwrap().insert(4,crate::capture::Thumb{image:ffi::CgImage(image),at:now,used:now,gen:1,epoch:0,bytes:320*200*4,pid:std::process::id() as i32,resolution:200});
+        }
+        a.content_dirty=true;a.redraw();
+        assert!(a.thumb_ns.contains_key(&4));
+        unsafe {
+            let view=&*(a.image_view.get() as *const NSImageView);
+            let bounds:NSRect=msg_send![view,bounds];
+            let rep:Retained<objc2_app_kit::NSBitmapImageRep>=msg_send![view,bitmapImageRepForCachingDisplayInRect:bounds];
+            let _:()=msg_send![view,cacheDisplayInRect:bounds,toBitmapImageRep:&*rep];
+            let properties=NSDictionary::<NSObject,NSObject>::new();
+            let data:Retained<objc2_foundation::NSData>=msg_send![&rep,representationUsingType:4usize,properties:&*properties];
+            let ok:bool=msg_send![&data,writeToFile:&*util::ns_string(&path.to_string_lossy()),atomically:true];
+            assert!(ok);
+            let first=&*(a.ax_cards[0].get() as *const AnyObject);
+            let label:Retained<NSString>=msg_send![first,accessibilityLabel];
+            assert!(label.to_string().contains("项目 1"));
+        }
+        a.shared.lock().unwrap().visible=false;
+    });
+}
+
+struct BorrowedImage(ffi::CGImageRef);
+impl Drop for BorrowedImage { fn drop(&mut self) { unsafe { ffi::cf_release(self.0); } } }
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "WinflowAccessibilityTarget"]
+    struct AccessibilityTarget;
+    unsafe impl NSObjectProtocol for AccessibilityTarget {}
+    impl AccessibilityTarget {
+        #[unsafe(method(chooseWindow:))]
+        fn choose_window(&self, sender: &AnyObject) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let id: isize = unsafe { msg_send![sender, tag] };
+                crate::state::dispatch_main(MainCmd::ActivateWindow(id as u32));
+            }));
+        }
+    }
+);
+fn accessibility_target() -> &'static AccessibilityTarget {
+    static TARGET: OnceLock<ffi::ProcessPtr> = OnceLock::new();
+    let p = TARGET.get_or_init(|| {
+        let target: Retained<AccessibilityTarget> = unsafe { msg_send![AccessibilityTarget::alloc(), init] };
+        ffi::ProcessPtr(Retained::into_raw(target).cast())
+    });
+    unsafe { &*(p.get() as *const AccessibilityTarget) }
+}
+
+fn fit_label_middle(s: &str, max_w: f64, font: &NSFont, color: &NSColor) -> String {
+    if text_width(s,font,color) <= max_w { return s.into(); }
+    let chars: Vec<_> = s.chars().collect();
+    let (mut lo,mut hi) = (0,chars.len());
+    let make = |n: usize| {
+        let front = (n+1)/2;
+        format!("{}…{}", chars[..front].iter().collect::<String>(), chars[chars.len()-(n-front)..].iter().collect::<String>())
+    };
+    while lo < hi { let mid = (lo+hi+1)/2; if text_width(&make(mid),font,color) <= max_w { lo=mid; } else { hi=mid-1; } }
+    make(lo)
 }
 
 // ---------- helpers ----------
@@ -1586,7 +1816,7 @@ fn dict2(
     }
 }
 
-fn draw_label(item: &Item, r: &layout::ItemRect, is_sel: bool) {
+fn draw_label(title: &str, r: &layout::ItemRect, is_sel: bool) {
     unsafe {
         // Subtle divider between the thumbnail and the title.
         let div = NSColor::colorWithCalibratedWhite_alpha(0.9, 0.14);
@@ -1597,14 +1827,10 @@ fn draw_label(item: &Item, r: &layout::ItemRect, is_sel: bool) {
         );
         let _: () = msg_send![NSBezierPath::class(), fillRect: div_rect];
 
-        let title = if item.title.is_empty() { &item.owner } else { &item.title };
         let font = NSFont::boldSystemFontOfSize(13.0);
         let col = NSColor::colorWithCalibratedWhite_alpha(if is_sel { 0.90 } else { 0.80 }, 1.0);
-        // Right-prioritized ellipsis: keep the tail (most relevant) and drop
-        // overflow from the left, so long titles never spill past the label.
-        let max_w = (r.label.w - 16.0).max(0.0);
-        let t = fit_label(title, max_w, &*font, &*col);
-        let ns = util::ns_string(&t);
+        // Labels are measured/cached with a middle ellipsis by the compositor.
+        let ns = util::ns_string(title);
         let attrs = dict2(&*font_key(), &*font, &*color_key(), &*col);
         let at: Retained<NSAttributedString> = msg_send![
             NSAttributedString::alloc(),
@@ -1616,36 +1842,6 @@ fn draw_label(item: &Item, r: &layout::ItemRect, is_sel: bool) {
         let y = r.label.y + (r.label.h - sz.height) / 2.0;
         let _: () = msg_send![&*at, drawAtPoint: NSPoint::new(x, y)];
     }
-}
-
-/// Fit `s` to at most `max_w` points, keeping the RIGHT-most characters and
-/// ellipsizing the left ("…suffix"). Returns the original string when it fits.
-fn fit_label(s: &str, max_w: f64, font: &NSFont, color: &NSColor) -> String {
-    if text_width(s, font, color) <= max_w {
-        return s.to_string();
-    }
-    let count = s.chars().count();
-    // Binary search the largest tail that fits with the leading "…".
-    let mut lo = 0usize;
-    let mut hi = count;
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        if text_width(&format!("…{}", tail_chars(s, mid)), font, color) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        "…".to_string()
-    } else {
-        format!("…{}", tail_chars(s, lo))
-    }
-}
-
-/// The last `n` chars of `s`.
-fn tail_chars(s: &str, n: usize) -> String {
-    s.chars().skip(s.chars().count().saturating_sub(n)).collect()
 }
 
 /// Rendered width of `s` with the given font/color (measured directly via

@@ -5,8 +5,11 @@ use crate::state::{Core, MainCmd};
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, OnceLock, mpsc};
 use std::time::{Duration, Instant};
+
+static WAKE: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+pub fn wake() { if let Some(tx) = WAKE.get() { let _ = tx.try_send(()); } }
 
 pub struct Thumb {
     pub image: ffi::CgImage,
@@ -16,6 +19,7 @@ pub struct Thumb {
     pub used: Instant,
     pub bytes: usize,
     pub pid: i32,
+    pub resolution: usize,
 }
 impl Drop for Thumb {
     fn drop(&mut self) { unsafe { ffi::cf_release(self.image.0) }; }
@@ -59,13 +63,17 @@ impl ThumbCache {
     /// Dormant Spaces retain good frames under a hard pixel-byte budget.
     /// Prefer active windows, but even those cannot exceed the hard cap.
     pub fn prune(&mut self, active: &HashSet<u32>, now: Instant) -> usize {
+        self.prune_prioritized(active, active, now)
+    }
+
+    fn prune_prioritized(&mut self, active: &HashSet<u32>, priority: &HashSet<u32>, now: Instant) -> usize {
         let before = self.len();
         self.entries.retain(|id, th| active.contains(id) || now.duration_since(th.used) < CACHE_TTL);
         let mut total: usize = self.values().map(|th| th.bytes).sum();
         if total > CACHE_BYTES {
-            let mut order: Vec<_> = self.iter().map(|(id, th)| (*id, active.contains(id), th.used)).collect();
-            order.sort_by_key(|(_, active, used)| (*active, *used));
-            for (id, _, _) in order {
+            let mut order: Vec<_> = self.iter().map(|(id, th)| (*id, priority.contains(id), active.contains(id), th.used)).collect();
+            order.sort_by_key(|(_, priority, active, used)| (*priority, *active, *used));
+            for (id, _, _, _) in order {
                 if total <= CACHE_BYTES { break; }
                 if let Some(th) = self.entries.remove(&id) { total -= th.bytes; }
             }
@@ -78,7 +86,7 @@ const CACHE_TTL: Duration = Duration::from_secs(300);
 static GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
-struct Job { id: u32, pid: i32, epoch: u64 }
+struct Job { id: u32, pid: i32, epoch: u64, height: usize, budget: usize }
 struct ResultFrame { job: Job, image: Option<Thumb>, dark: bool, elapsed: Duration }
 
 #[derive(Clone, Copy)]
@@ -95,14 +103,24 @@ fn capture_due(th: Option<&Thumb>, retry: Option<&Retry>, pid: i32,
     epoch: u64, now: Instant, interval: Duration) -> bool {
     if let Some(retry) = retry {
         now >= retry.at || (retry.failures == 0
-            && th.is_some_and(|th| now.duration_since(th.at) >= interval))
+            && th.is_none_or(|th| th.pid != pid || th.epoch != epoch || now.duration_since(th.at) >= interval))
     } else {
         th.is_none_or(|th| th.pid != pid || th.epoch != epoch || now.duration_since(th.at) >= interval)
     }
 }
 
+/// Reserve up to 6MiB for three focused cards; distribute the rest across all
+/// active windows. Actual capture dimensions also obey each job's byte cap.
+fn preview_budget(count: usize, preferred: usize, important: bool) -> (usize, usize) {
+    if important { return (preferred, 2*1024*1024); }
+    let bytes=(CACHE_BYTES-6*1024*1024)/count.max(1);
+    (((bytes as f64/12.0).sqrt() as usize).min(preferred).max(1),bytes.max(4))
+}
+
 pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
     thumbs: Arc<RwLock<ThumbCache>>, thumb_px_h: usize) {
+    let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+    let _ = WAKE.set(wake_tx);
     let (tx, rx) = mpsc::sync_channel::<Job>(2);
     let rx = Arc::new(Mutex::new(rx));
     let (done_tx, done_rx) = mpsc::channel::<ResultFrame>();
@@ -114,14 +132,15 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
             let Ok(job) = rx.lock().unwrap().recv() else { return };
             let started = Instant::now();
             let valid = cache.read().unwrap().accepts(job.epoch);
-            let (raw, dark) = if valid { unsafe { ffi::capture_window_image(job.id, thumb_px_h) } }
+            let (raw, dark) = if valid { unsafe { ffi::capture_window_image_budget(job.id, job.height, job.budget) } }
                 else { (std::ptr::null(), false) };
             let image = if raw.is_null() { None } else {
                 let (w, h) = unsafe { ffi::cg_image_size(raw) };
                 Some(Thumb { image: ffi::CgImage(raw), at: Instant::now(), used: Instant::now(),
-                    gen: GEN.fetch_add(1, Ordering::Relaxed) + 1, epoch: job.epoch, bytes: w * h * 4, pid: job.pid })
+                    gen: GEN.fetch_add(1, Ordering::Relaxed) + 1, epoch: job.epoch, bytes: w * h * 4, pid: job.pid, resolution: job.height })
             };
             if done.send(ResultFrame { job, image, dark, elapsed: started.elapsed() }).is_err() { return; }
+            wake();
         });
     }
     std::thread::spawn(move || {
@@ -134,8 +153,11 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
         let mut owners = HashMap::new();
         let mut in_flight = HashSet::new();
         let mut retries: HashMap<u32, Retry> = HashMap::new();
+        let mut wait = Duration::from_millis(50);
+        let mut priority = HashSet::new();
         loop {
-            std::thread::sleep(Duration::from_millis(50));
+            let _ = wake_rx.recv_timeout(wait);
+            wait = Duration::from_millis(50);
             let now = Instant::now();
             let (current, paused, resume_at) = {
                 let cache = thumbs.read().unwrap();
@@ -159,7 +181,7 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
             while let Ok(result) = done_rx.try_recv() {
                 in_flight.remove(&(result.job.epoch, result.job.id));
                 let mut cache = thumbs.write().unwrap();
-                if !cache.accepts(result.job.epoch) {
+                if !cache.accepts(result.job.epoch) || owners.get(&result.job.id).is_some_and(|pid| *pid != result.job.pid) {
                     util::log(&format!("capture discard obsolete id={} epoch={}", result.job.id, result.job.epoch));
                     continue;
                 }
@@ -170,8 +192,8 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                 let suspicious = defer_dark_frame(result.dark, recovery, failures);
                 let success = if suspicious { false } else { cache.publish(result.job, result.image) };
                 if success {
-                    let active = tracked.iter().copied().collect();
-                    let removed = cache.prune(&active, now);
+                    let active=tracked.iter().copied().chain(priority.iter().copied()).collect();
+                    let removed = cache.prune_prioritized(&active,&priority, now);
                     if removed != 0 { util::log(&format!("thumbnail cache evicted={removed} (publish budget)")); }
                 }
                 drop(cache);
@@ -191,7 +213,8 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                     retries.insert(result.job.id, retry);
                 }
             }
-            if paused || now < resume_at { continue; }
+            if paused { wait = Duration::from_secs(1); continue; }
+            if now < resume_at { wait = resume_at - now; continue; }
             if settling || last_resync.elapsed() >= Duration::from_secs(10) {
                 // No Core/cache lock during window-server enumeration.
                 let fresh_owners = crate::windows::onscreen_window_owners(&cfg, std::process::id());
@@ -207,34 +230,64 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                 shared.lock().unwrap().tracked = tracked.clone();
                 retries.retain(|id, _| tracked.contains(id));
             }
-            let mut active: HashSet<_> = tracked.iter().copied().collect();
             // Main thread can add freshly collected windows between resyncs.
-            let visible = {
+            let (visible, selected) = {
                 let core = shared.lock().unwrap();
-                if core.visible { core.items.iter().map(|i| (i.id, i.pid)).collect::<Vec<_>>() } else { Vec::new() }
+                let cards = if core.visible {
+                    core.items.iter().enumerate().filter(|(i,_)| core.layout.as_ref().is_some_and(|l| l.card_visible(*i)))
+                        .map(|(_,i)| (i.id, i.pid)).collect::<Vec<_>>()
+                } else { Vec::new() };
+                (cards, core.items.get(core.selection).map(|it| it.id))
             };
-            active.extend(visible.iter().map(|(id, _)| *id));
+            let mut focused = visible.clone();
+            if let Some(idx) = visible.iter().position(|(id,_)| Some(*id) == selected) {
+                focused.sort_by_key(|(id,_)| {
+                    let i = visible.iter().position(|(v,_)| v == id).unwrap();
+                    i.abs_diff(idx)
+                });
+            }
+            priority = focused.iter().take(3).map(|(id,_)| *id).collect();
             for (id, pid) in &visible { owners.insert(*id, *pid); }
             let cache = thumbs.read().unwrap();
             // Prioritize the displayed cards over other monitors' warm-up.
-            let mut candidates: Vec<_> = visible.into_iter().map(|(id, _)| id).collect();
+            let displayed: HashSet<_> = visible.iter().map(|(id,_)| *id).collect();
+            let mut candidates: Vec<_> = focused.into_iter().map(|(id, _)| id).collect();
             for id in &tracked {
                 if !candidates.contains(id) { candidates.push(*id); }
             }
+            let count = candidates.len().max(1);
+            let mut next_due = now + Duration::from_secs(1);
             for id in candidates {
                 if in_flight.len() >= 2 { break; }
                 if in_flight.contains(&(epoch, id)) { continue; }
                 let pid = owners[&id];
-                let due = capture_due(cache.get(&id), retries.get(&id), pid, epoch, now, interval);
+                let important = priority.contains(&id);
+                let (height,budget)=preview_budget(count,thumb_px_h,important);
+                let cadence = if important { interval.min(Duration::from_millis(750)) }
+                    else if displayed.contains(&id) { interval.min(Duration::from_secs(3)) } else { interval };
+                let th = cache.get(&id);
+                let retry = retries.get(&id);
+                let resize = th.is_some_and(|t| t.bytes > budget || (important && t.resolution < height));
+                let due = capture_due(th, retry, pid, epoch, now, cadence)
+                    || (resize && retry.is_none_or(|r| r.failures == 0 || now >= r.at));
+                let deadline = match retry {
+                    Some(r) if r.failures > 0 => r.at,
+                    Some(r) => th.map_or(now, |t| r.at.min(t.at + cadence)),
+                    None => th.map_or(now, |t| t.at + cadence),
+                };
+                next_due = next_due.min(deadline);
                 if due {
                     in_flight.insert((epoch, id));
-                    if tx.try_send(Job { id, pid, epoch }).is_err() { in_flight.remove(&(epoch, id)); }
+                    if tx.try_send(Job { id, pid, epoch, height, budget }).is_err() { in_flight.remove(&(epoch, id)); }
                 }
             }
             drop(cache);
+            wait = if in_flight.is_empty() { next_due.saturating_duration_since(now).max(Duration::from_millis(50)) }
+                else { Duration::from_secs(1) }; // worker completion wakes immediately
             if last_gc.elapsed() >= Duration::from_secs(1) {
                 last_gc = now;
-                let removed = thumbs.write().unwrap().prune(&active, now);
+                let active=tracked.iter().copied().chain(priority.iter().copied()).collect();
+                let removed = thumbs.write().unwrap().prune_prioritized(&active,&priority, now);
                 if removed != 0 { util::log(&format!("thumbnail cache evicted={removed} (TTL/budget)")); }
             }
         }
@@ -249,21 +302,39 @@ fn defer_dark_frame(dark: bool, recovery: bool, failures: u32) -> bool {
 mod tests {
     use super::*;
     fn thumb(at: Instant, epoch: u64, bytes: usize) -> Thumb {
-        Thumb { image: ffi::CgImage(std::ptr::null()), at, used: at, gen: 1, epoch, bytes, pid: 10 }
+        Thumb { image: ffi::CgImage(std::ptr::null()), at, used: at, gen: 1, epoch, bytes, pid: 10, resolution: 400 }
     }
+    #[test]
+    fn tiered_budget_fits_many_windows_and_keeps_selected_sharp() {
+        for count in [3,30,60,100,1000] {
+            let (low_h,low_bytes)=preview_budget(count,400,false);
+            let (high_h,high_bytes)=preview_budget(count,400,true);
+            assert_eq!(high_h,400);assert!(low_h<=high_h);
+            assert!(low_bytes*(count-3)+high_bytes*3<=CACHE_BYTES);
+        }
+    }
+
+    #[test]
+    fn evicted_success_is_due_but_failure_keeps_backoff() {
+        let now=Instant::now(); let periodic=Retry{failures:0,at:now+Duration::from_secs(45)};
+        assert!(capture_due(None,Some(&periodic),10,0,now,Duration::from_secs(45)));
+        let failed=Retry::failed(None,now);
+        assert!(!capture_due(None,Some(&failed),10,0,now,Duration::from_secs(45)));
+    }
+
     #[test]
     fn failed_or_old_capture_never_replaces_last_good_frame() {
         let now = Instant::now();
         let mut c = ThumbCache::new();
         c.insert(1, thumb(now, 0, 10));
-        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 0 }, None));
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 0, height: 400, budget: CACHE_BYTES }, None));
         c.invalidate(false);
-        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 0 }, Some(thumb(now, 0, 99))));
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 0, height: 400, budget: CACHE_BYTES }, Some(thumb(now, 0, 99))));
         assert_eq!(c[&1].bytes, 10);
-        assert!(c.publish(Job { id: 1, pid: 10, epoch: 1 }, Some(thumb(now, 1, 20))));
+        assert!(c.publish(Job { id: 1, pid: 10, epoch: 1, height: 400, budget: CACHE_BYTES }, Some(thumb(now, 1, 20))));
         assert_eq!(c[&1].bytes, 20);
         c.invalidate(true);
-        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 2 }, Some(thumb(now, 2, 30))));
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 2, height: 400, budget: CACHE_BYTES }, Some(thumb(now, 2, 30))));
         assert_eq!(c[&1].bytes, 20);
     }
     #[test]
@@ -293,12 +364,12 @@ mod tests {
         assert!(!capture_due(c.get(&1), None, 10, 0, t, interval));
         c.invalidate(false);
         assert!(capture_due(c.get(&1), None, 10, 1, t, interval));
-        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 1 }, None));
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 1, height: 400, budget: CACHE_BYTES }, None));
         let retry = Retry::failed(None, t);
         assert!(!capture_due(c.get(&1), Some(&retry), 10, 1, t, interval));
         let later = t + Duration::from_millis(200);
         assert!(capture_due(c.get(&1), Some(&retry), 10, 1, later, interval));
-        assert!(c.publish(Job { id: 1, pid: 10, epoch: 1 }, Some(thumb(later, 1, 20))));
+        assert!(c.publish(Job { id: 1, pid: 10, epoch: 1, height: 400, budget: CACHE_BYTES }, Some(thumb(later, 1, 20))));
         assert_eq!(c[&1].bytes, 20);
         assert!(!capture_due(c.get(&1), None, 10, 1, later, interval));
         assert!(capture_due(None, None, 10, 1, later, interval), "new windows prewarm immediately");
