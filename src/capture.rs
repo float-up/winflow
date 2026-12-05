@@ -27,6 +27,7 @@ impl Drop for Thumb {
 
 pub struct ThumbCache {
     entries: HashMap<u32, Thumb>,
+    fallback: HashMap<u32, Thumb>,
     pub epoch: u64,
     pub paused: bool,
     pub resume_at: Instant,
@@ -41,8 +42,32 @@ impl DerefMut for ThumbCache {
 impl Default for ThumbCache { fn default() -> Self { Self::new() } }
 impl ThumbCache {
     pub fn new() -> Self {
-        Self { entries: HashMap::new(), epoch: 0, paused: false, resume_at: Instant::now() }
+        Self { entries: HashMap::new(), fallback: HashMap::new(), epoch: 0, paused: false, resume_at: Instant::now() }
     }
+    /// Display may use an old epoch: epoch only gates capture publication.
+    /// Never show another process's pixels after a window id is reused.
+    pub fn preview(&self, id: u32, pid: i32) -> Option<&Thumb> {
+        self.entries.get(&id).filter(|th| th.pid == pid)
+            .or_else(|| self.fallback.get(&id).filter(|th| th.pid == pid))
+    }
+
+    pub fn touch_preview(&mut self, id: u32, pid: i32, now: Instant) -> Option<&Thumb> {
+        if let Some(th) = self.entries.get_mut(&id).filter(|th| th.pid == pid) { th.used = now; }
+        if let Some(th) = self.fallback.get_mut(&id).filter(|th| th.pid == pid) { th.used = now; }
+        self.preview(id, pid)
+    }
+
+    pub fn preview_ids(&self) -> HashSet<u32> {
+        self.entries.keys().chain(self.fallback.keys()).copied().collect()
+    }
+
+    fn publish_fallback(&mut self, job: Job, image: Option<Thumb>) {
+        if !self.accepts(job.epoch) { return; }
+        // A reused window id must not keep a fallback for its previous owner.
+        if self.fallback.get(&job.id).is_some_and(|th| th.pid != job.pid) { self.fallback.remove(&job.id); }
+        if let Some(image) = image { self.fallback.insert(job.id, image); }
+    }
+
     /// Called on main without Core held. The same write lock serializes this
     /// invalidation with publication, so no stale worker can overwrite it.
     pub fn invalidate(&mut self, paused: bool) {
@@ -60,6 +85,12 @@ impl ThumbCache {
         } else { false }
     }
 
+    fn publish_frame(&mut self, job: Job, image: Option<Thumb>, fallback: Option<Thumb>) -> bool {
+        if !self.publish(job,image) { return false; }
+        self.publish_fallback(job,fallback);
+        true
+    }
+
     /// Dormant Spaces retain good frames under a hard pixel-byte budget.
     /// Prefer active windows, but even those cannot exceed the hard cap.
     pub fn prune(&mut self, active: &HashSet<u32>, now: Instant) -> usize {
@@ -68,13 +99,31 @@ impl ThumbCache {
 
     fn prune_prioritized(&mut self, active: &HashSet<u32>, priority: &HashSet<u32>, now: Instant) -> usize {
         let before = self.len();
-        self.entries.retain(|id, th| active.contains(id) || now.duration_since(th.used) < CACHE_TTL);
+        // Last-good small previews have no time expiry. Bound them separately,
+        // preferring current windows, so periodic refresh cannot erase a Space.
+        let mut fallback_bytes: usize = self.fallback.values().map(|th| th.bytes).sum();
+        if fallback_bytes > FALLBACK_BYTES {
+            let mut order: Vec<_> = self.fallback.iter().map(|(id,th)|
+                (*id, priority.contains(id), active.contains(id), th.used)).collect();
+            order.sort_by_key(|&(id,priority,active,used)| (priority,active,used,id));
+            for (id,_,_,_) in order {
+                if fallback_bytes <= FALLBACK_BYTES { break; }
+                if let Some(th) = self.fallback.remove(&id) { fallback_bytes -= th.bytes; }
+            }
+        }
+        // TTL is allowed to remove a detailed frame only after a usable
+        // same-owner fallback exists. A failed downscale must not turn expiry
+        // into loss of the last successful image. Budget pressure is separate.
+        let fallback = &self.fallback;
+        self.entries.retain(|id, th| active.contains(id)
+            || now.saturating_duration_since(th.used) < CACHE_TTL
+            || !fallback.get(id).is_some_and(|small| small.pid == th.pid));
         let mut total: usize = self.values().map(|th| th.bytes).sum();
-        if total > CACHE_BYTES {
+        if total > PRIMARY_BYTES {
             let mut order: Vec<_> = self.iter().map(|(id, th)| (*id, priority.contains(id), active.contains(id), th.used)).collect();
             order.sort_by_key(|(_, priority, active, used)| (*priority, *active, *used));
             for (id, _, _, _) in order {
-                if total <= CACHE_BYTES { break; }
+                if total <= PRIMARY_BYTES { break; }
                 if let Some(th) = self.entries.remove(&id) { total -= th.bytes; }
             }
         }
@@ -82,12 +131,16 @@ impl ThumbCache {
     }
 }
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const FALLBACK_BYTES: usize = 8 * 1024 * 1024;
+const PRIMARY_BYTES: usize = CACHE_BYTES - FALLBACK_BYTES;
+const FALLBACK_IMAGE_BYTES: usize = 128 * 1024;
+const FALLBACK_HEIGHT: usize = 128;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 static GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct Job { id: u32, pid: i32, epoch: u64, height: usize, budget: usize }
-struct ResultFrame { job: Job, image: Option<Thumb>, dark: bool, elapsed: Duration }
+struct ResultFrame { job: Job, image: Option<Thumb>, fallback: Option<Thumb>, dark: bool, elapsed: Duration }
 
 #[derive(Clone, Copy)]
 struct Retry { failures: u32, at: Instant }
@@ -113,7 +166,7 @@ fn capture_due(th: Option<&Thumb>, retry: Option<&Retry>, pid: i32,
 /// active windows. Actual capture dimensions also obey each job's byte cap.
 fn preview_budget(count: usize, preferred: usize, important: bool) -> (usize, usize) {
     if important { return (preferred, 2*1024*1024); }
-    let bytes=(CACHE_BYTES-6*1024*1024)/count.max(1);
+    let bytes=(PRIMARY_BYTES-6*1024*1024)/count.max(1);
     (((bytes as f64/12.0).sqrt() as usize).min(preferred).max(1),bytes.max(4))
 }
 
@@ -139,7 +192,15 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                 Some(Thumb { image: ffi::CgImage(raw), at: Instant::now(), used: Instant::now(),
                     gen: GEN.fetch_add(1, Ordering::Relaxed) + 1, epoch: job.epoch, bytes: w * h * 4, pid: job.pid, resolution: job.height })
             };
-            if done.send(ResultFrame { job, image, dark, elapsed: started.elapsed() }).is_err() { return; }
+            let fallback = image.as_ref().and_then(|th| {
+                let (raw, _) = unsafe { ffi::thumbnail_from_image(th.image.0, FALLBACK_HEIGHT, FALLBACK_IMAGE_BYTES) };
+                if raw.is_null() { return None; }
+                let (w,h) = unsafe { ffi::cg_image_size(raw) };
+                Some(Thumb { image: ffi::CgImage(raw), at: th.at, used: th.used,
+                    gen: GEN.fetch_add(1,Ordering::Relaxed)+1, epoch: th.epoch,
+                    bytes:w*h*4, pid:th.pid, resolution:h })
+            });
+            if done.send(ResultFrame { job, image, fallback, dark, elapsed: started.elapsed() }).is_err() { return; }
             wake();
         });
     }
@@ -190,11 +251,11 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                 let recovery = cache.get(&result.job.id).is_none_or(|th| th.epoch != epoch);
                 let failures = retries.get(&result.job.id).map_or(0, |r| r.failures);
                 let suspicious = defer_dark_frame(result.dark, recovery, failures);
-                let success = if suspicious { false } else { cache.publish(result.job, result.image) };
+                let success = if suspicious { false } else { cache.publish_frame(result.job, result.image, result.fallback) };
                 if success {
                     let active=tracked.iter().copied().chain(priority.iter().copied()).collect();
                     let removed = cache.prune_prioritized(&active,&priority, now);
-                    if removed != 0 { util::log(&format!("thumbnail cache evicted={removed} (publish budget)")); }
+                    if removed != 0 { util::log(&format!("thumbnail primary cache evicted={removed} (publish budget; fallback retained within 8MiB)")); }
                 }
                 drop(cache);
                 if success {
@@ -286,9 +347,13 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                 else { Duration::from_secs(1) }; // worker completion wakes immediately
             if last_gc.elapsed() >= Duration::from_secs(1) {
                 last_gc = now;
-                let active=tracked.iter().copied().chain(priority.iter().copied()).collect();
-                let removed = thumbs.write().unwrap().prune_prioritized(&active,&priority, now);
-                if removed != 0 { util::log(&format!("thumbnail cache evicted={removed} (TTL/budget)")); }
+                let active: HashSet<_>=tracked.iter().copied().chain(priority.iter().copied()).collect();
+                let mut cache=thumbs.write().unwrap();
+                for id in &active {
+                    if let Some(&pid)=owners.get(id) { cache.touch_preview(*id,pid,now); }
+                }
+                let removed = cache.prune_prioritized(&active,&priority, now);
+                if removed != 0 { util::log(&format!("thumbnail primary cache evicted={removed} (TTL/budget; fallback retained within 8MiB)")); }
             }
         }
     });
@@ -304,13 +369,120 @@ mod tests {
     fn thumb(at: Instant, epoch: u64, bytes: usize) -> Thumb {
         Thumb { image: ffi::CgImage(std::ptr::null()), at, used: at, gen: 1, epoch, bytes, pid: 10, resolution: 400 }
     }
+    fn job(id:u32,epoch:u64)->Job { Job{id,pid:10,epoch,height:400,budget:PRIMARY_BYTES} }
+
+    #[test]
+    fn every_window_on_idle_space_keeps_preview_after_repeated_ttl_gc() {
+        let t = Instant::now();
+        let mut cache = ThumbCache::new();
+        for id in 1..=12 {
+            assert!(cache.publish_frame(job(id, 0), Some(thumb(t, 0, 1024*1024)),
+                Some(thumb(t, 0, 100_000))));
+        }
+        cache.invalidate(false); // Space B; Space A cannot be captured now.
+        let active = HashSet::from([99]);
+        for seconds in [360, 600, 1800] {
+            let now = t + Duration::from_secs(seconds);
+            cache.publish_frame(job(99, 1), Some(thumb(now, 1, 1024*1024)),
+                Some(thumb(now, 1, 100_000)));
+            cache.prune(&active, now);
+            for id in 1..=12 {
+                assert!(!cache.contains_key(&id), "expired primary can be released");
+                assert_eq!(cache.preview(id, 10).unwrap().at, t,
+                    "window {id} must keep its last preview after {seconds}s");
+            }
+        }
+        cache.invalidate(false); // Return to A; immediate rendering precedes capture.
+        for id in 1..=12 {
+            assert!(!cache.publish_frame(job(id, 2), None, None));
+            assert_eq!(cache.touch_preview(id, 10, t+Duration::from_secs(1801)).unwrap().at, t);
+            assert!(capture_due(cache.get(&id), None, 10, 2,
+                t+Duration::from_secs(1801), Duration::from_secs(30)));
+        }
+    }
+
+    #[test]
+    fn ttl_cannot_remove_last_image_when_fallback_generation_failed() {
+        let t = Instant::now();
+        let mut cache = ThumbCache::new();
+        cache.publish_frame(job(1, 0), Some(thumb(t, 0, 1000)), None);
+        for seconds in [360, 600, 1800] {
+            cache.prune(&HashSet::new(), t+Duration::from_secs(seconds));
+            assert_eq!(cache.preview(1, 10).unwrap().at, t);
+        }
+        // A fallback from a different owner is not a substitute.
+        let mut foreign = thumb(t, 0, 100);
+        foreign.pid = 20;
+        cache.fallback.insert(1, foreign);
+        cache.prune(&HashSet::new(), t+Duration::from_secs(3600));
+        assert!(cache.contains_key(&1));
+        // Once a same-owner small frame exists, expiry may release the primary.
+        cache.fallback.insert(1, thumb(t, 0, 100));
+        cache.prune(&HashSet::new(), t+Duration::from_secs(3601));
+        assert!(!cache.contains_key(&1));
+        assert!(cache.preview(1, 10).is_some());
+    }
+
+    #[test]
+    fn returning_after_30_seconds_or_ttl_uses_last_good_preview() {
+        let t=Instant::now(); let mut c=ThumbCache::new();
+        c.publish_frame(job(1,0),Some(thumb(t,0,PRIMARY_BYTES/2)),Some(thumb(t,0,100_000)));
+        c.invalidate(false); // leave desktop A for B
+        let later=t+Duration::from_secs(30);
+        for id in [2,3,4] {
+            c.publish_frame(job(id,1),Some(thumb(later,1,PRIMARY_BYTES/2)),Some(thumb(later,1,100_000)));
+            c.prune(&HashSet::from([2,3,4]),later);
+        }
+        assert!(!c.contains_key(&1),"primary from A was evicted under pressure");
+        assert_eq!(c.preview(1,10).unwrap().at,t);
+        c.prune(&HashSet::from([2,3,4]),t+CACHE_TTL+Duration::from_secs(1));
+        assert!(c.preview(1,10).is_some(),"fallback has no timer expiry");
+        c.invalidate(false); // return to A
+        assert!(capture_due(c.get(&1),None,10,2,later,Duration::from_secs(30)));
+        assert!(!c.publish_frame(job(1,2),None,None));
+        assert_eq!(c.preview(1,10).unwrap().at,t,"failed refresh keeps last good image");
+        assert!(!c.publish_frame(job(1,1),Some(thumb(later,1,20)),Some(thumb(later,1,10))));
+        assert_eq!(c.preview(1,10).unwrap().at,t,"late result cannot overwrite fallback");
+        assert!(c.publish_frame(job(1,2),Some(thumb(later,2,20)),Some(thumb(later,2,10))));
+        assert_eq!(c.preview(1,10).unwrap().epoch,2);
+        assert!(c.preview(1,20).is_none(),"PID reuse never exposes old pixels");
+    }
+
+    #[test]
+    fn fallback_lru_and_primary_share_bounded_32_mib() {
+        let t=Instant::now(); let mut c=ThumbCache::new();
+        for id in 1..=80 {
+            let at=t+Duration::from_millis(id as u64);
+            c.publish_frame(job(id,0),Some(thumb(at,0,1024*1024)),Some(thumb(at,0,FALLBACK_IMAGE_BYTES)));
+        }
+        c.touch_preview(1,10,t+Duration::from_secs(1));
+        c.prune_prioritized(&HashSet::from([80]),&HashSet::from([80]),t+Duration::from_secs(2));
+        assert_eq!(c.fallback.len(),64);
+        assert!(c.fallback.contains_key(&1)); assert!(c.fallback.contains_key(&80));
+        assert!(!c.fallback.contains_key(&2));
+        assert!(c.values().map(|t|t.bytes).sum::<usize>()<=PRIMARY_BYTES);
+        assert!(c.fallback.values().map(|t|t.bytes).sum::<usize>()<=FALLBACK_BYTES);
+        assert!(c.values().chain(c.fallback.values()).map(|t|t.bytes).sum::<usize>()<=CACHE_BYTES);
+    }
+
+    #[test]
+    fn fallback_reuse_checks_pid_and_failed_conversion_keeps_previous() {
+        let t=Instant::now(); let mut c=ThumbCache::new();
+        c.publish_frame(job(1,0),Some(thumb(t,0,20)),Some(thumb(t,0,10)));
+        c.publish_frame(job(1,0),Some(thumb(t,0,20)),None);
+        assert!(c.fallback.contains_key(&1));
+        let mut replacement=thumb(t,0,20);replacement.pid=20;
+        c.publish_frame(Job{pid:20,..job(1,0)},Some(replacement),None);
+        assert!(!c.fallback.contains_key(&1));assert!(c.preview(1,10).is_none());
+    }
+
     #[test]
     fn tiered_budget_fits_many_windows_and_keeps_selected_sharp() {
         for count in [3,30,60,100,1000] {
             let (low_h,low_bytes)=preview_budget(count,400,false);
             let (high_h,high_bytes)=preview_budget(count,400,true);
             assert_eq!(high_h,400);assert!(low_h<=high_h);
-            assert!(low_bytes*(count-3)+high_bytes*3<=CACHE_BYTES);
+            assert!(low_bytes*(count-3)+high_bytes*3<=PRIMARY_BYTES);
         }
     }
 
@@ -380,12 +552,15 @@ mod tests {
     fn space_switch_retains_frames_but_ttl_and_byte_budget_are_bounded() {
         let now = Instant::now();
         let mut c = ThumbCache::new();
-        c.insert(1, thumb(now - Duration::from_secs(10), 0, CACHE_BYTES / 2));
-        c.insert(2, thumb(now, 0, CACHE_BYTES / 2));
+        c.insert(1, thumb(now - Duration::from_secs(10), 0, PRIMARY_BYTES / 2));
+        c.insert(2, thumb(now, 0, PRIMARY_BYTES / 2));
         assert_eq!(c.prune(&HashSet::from([2]), now), 0);
-        c.insert(3, thumb(now, 0, CACHE_BYTES / 2));
+        c.insert(3, thumb(now, 0, PRIMARY_BYTES / 2));
         assert_eq!(c.prune(&HashSet::from([2, 3]), now), 1);
         assert!(!c.contains_key(&1));
+        c.fallback.insert(2, thumb(now, 0, 100));
+        c.fallback.insert(3, thumb(now, 0, 100));
         assert_eq!(c.prune(&HashSet::new(), now + CACHE_TTL), 2);
+        assert!(c.preview(2, 10).is_some() && c.preview(3, 10).is_some());
     }
 }

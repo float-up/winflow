@@ -409,7 +409,7 @@ impl AppInner {
         self.last_window_ids = data.last_window_ids;
         let hits = {
             let cache = self.thumbs.read().unwrap();
-            data.items.iter().filter(|it| cache.get(&it.id).is_some_and(|th| th.pid == it.pid)).count()
+            data.items.iter().filter(|it| cache.preview(it.id,it.pid).is_some()).count()
         };
         util::log(&format!("overlay show windows={} cache_hits={hits} generation={}", data.items.len(), self.show_gen));
         {
@@ -934,8 +934,7 @@ impl AppInner {
             let now = Instant::now();
             items.iter().enumerate().map(|(i,it)| {
                 if !layout.card_visible(i) { return None; }
-                let th = thumbs.get_mut(&it.id).filter(|th| th.pid == it.pid)?;
-                th.used = now;
+                let th = thumbs.touch_preview(it.id,it.pid,now)?;
                 unsafe { ffi::CFRetain(th.image.0); }
                 Some((th.gen, BorrowedImage(th.image.0)))
             }).collect::<Vec<_>>()
@@ -1343,7 +1342,7 @@ impl AppInner {
                 } else { HashSet::new() };
                 drop(core);
                 let cache = self.thumbs.read().unwrap();
-                (cache.keys().copied().collect::<HashSet<_>>(), displayed)
+                (cache.preview_ids(), displayed)
             };
             self.thumb_ns.retain(|id, (_, p)| {
                 let keep = cached.contains(id) && displayed.contains(id);

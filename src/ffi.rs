@@ -707,9 +707,17 @@ pub unsafe fn capture_window_image_budget(id: CGWindowID, target_h_px: usize, ma
     if img.is_null() {
         return (std::ptr::null(), false);
     }
+    let result = thumbnail_from_image(img, target_h_px, max_bytes);
+    CFRelease(img);
+    result
+}
+
+/// Scale a borrowed good image without another window-server capture.
+/// The returned image owns +1; the caller retains ownership of `img`.
+pub unsafe fn thumbnail_from_image(img: CGImageRef, target_h_px: usize, max_bytes: usize) -> (CGImageRef, bool) {
+    if img.is_null() { return (std::ptr::null(), false); }
     let (sw, sh) = cg_image_size(img);
     if sw == 0 || sh == 0 {
-        CFRelease(img);
         return (std::ptr::null(), false);
     }
     // Bound unusually wide windows before allocating; preserve aspect ratio.
@@ -729,7 +737,6 @@ pub unsafe fn capture_window_image_budget(id: CGWindowID, target_h_px: usize, ma
     );
     if ctx.is_null() {
         CGColorSpaceRelease(space);
-        CFRelease(img);
         return (std::ptr::null(), false);
     }
     // NOTE: the CGWindowListCreateImage output is already in the correct
@@ -751,7 +758,6 @@ pub unsafe fn capture_window_image_budget(id: CGWindowID, target_h_px: usize, ma
     let out = if valid { CGBitmapContextCreateImage(ctx) } else { std::ptr::null() };
     CGContextRelease(ctx);
     CGColorSpaceRelease(space);
-    CFRelease(img);
     (out, dark)
 }
 
@@ -762,6 +768,30 @@ fn rgba_has_content(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+    #[test]
+    fn fallback_scaling_preserves_pixels_orientation_and_source_ownership() {
+        unsafe {
+            let space=CGColorSpaceCreateDeviceRGB();
+            let ctx=CGBitmapContextCreate(std::ptr::null_mut(),320,200,8,320*4,space,
+                KCG_BITMAP_INFO_PREMULTIPLIED_LAST | (4<<12));
+            assert!(!ctx.is_null());
+            let bytes=std::slice::from_raw_parts_mut(CGBitmapContextGetData(ctx).cast::<u8>(),320*200*4);
+            for (i,p) in bytes.chunks_exact_mut(4).enumerate() {
+                p.copy_from_slice(if i/320<100 { &[255,0,0,255] } else { &[0,0,255,255] });
+            }
+            let source=CGBitmapContextCreateImage(ctx);
+            let (small,dark)=thumbnail_from_image(source,128,128*1024);
+            assert!(!small.is_null() && !dark);
+            let (w,h)=cg_image_size(small); assert!(w*h*4<=128*1024 && h<=128);
+            CGContextDrawImage(ctx,CGRect::new(0.0,0.0,320.0,200.0),small);
+            let bytes=std::slice::from_raw_parts(CGBitmapContextGetData(ctx).cast::<u8>(),320*200*4);
+            assert!(bytes[(10*320+10)*4]>240 && bytes[(190*320+10)*4+2]>240);
+            CFRelease(small);
+            assert_eq!(cg_image_size(source),(320,200));
+            CFRelease(source);CGContextRelease(ctx);CGColorSpaceRelease(space);
+        }
+    }
+
     #[test]
     fn transparent_failure_is_rejected_but_black_windows_are_valid() {
         assert!(!rgba_has_content(&[0; 32]));
