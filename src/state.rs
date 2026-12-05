@@ -104,17 +104,17 @@ pub struct Core {
     /// event-tap thread on every flags change; the quick-tap timer uses it so
     /// the overlay is only shown while ⌘ is still down.
     pub cmd_held: bool,
+    /// Invalidates async results across release/re-press, even in same mode.
+    pub interaction_gen: u64,
     /// Quick-entry tags (⌘⇧1/2/3). Index 0..2 = tag numbers 1..3; each slot
     /// holds the tagged window id or None when free. Never compacted: when a
     /// tagged window closes its slot stays empty (other tags don't shift),
     /// and a new tag takes the lowest free slot (see `free_tag_slot`).
     pub tags: [Option<u32>; MAX_TAGS],
-    /// Window ids the capture loop should keep thumbnails for.
+    /// Visible windows to prewarm; cache retention is separately TTL/budgeted.
     pub tracked: Vec<u32>,
-    /// Ask the capture loop to refresh missing/provisional thumbnails now
-    /// (startup warm-up / overlay opened / desktop change). Stale thumbnails
-    /// are refreshed only by the periodic `capture_interval` pass, so a wake
-    /// never re-captures an already-cached image.
+    /// Request immediate visibility resync. Missing/stale images and retry
+    /// deadlines are checked every scheduler pass; recovery uses cache epoch.
     pub refresh_all: bool,
     pub wrap: bool,
     /// Thumbnail capture interval in milliseconds (runtime-adjustable).
@@ -145,6 +145,7 @@ impl Core {
             wrap,
             capture_interval_ms: crate::config::DEFAULT_CAPTURE_INTERVAL_SECS * 1000,
             cmd_held: false,
+            interaction_gen: 0,
             tags: [None, None, None],
         }
     }
@@ -215,11 +216,14 @@ pub enum MainCmd {
     OpenPanel,
     PermDialog,
     Tick,
+    Lifecycle(crate::lifecycle::Event),
     Quit,
 }
 
 /// Result of a background `windows::collect` for the overlay show path.
 pub struct ShowData {
+    pub show_gen: u64,
+    pub interaction_gen: u64,
     pub mode: Mode,
     pub display_id: u32,
     pub items: Vec<Item>,
@@ -522,6 +526,7 @@ impl TapCtx {
         self.mods_down = flags & MOD_MASK;
         core.cmd_held = self.mods_down & ffi::KCG_EVENT_FLAG_COMMAND != 0;
         if !core.cmd_held && (had_cmd || core.quick_pending || core.quick_show_dispatched) {
+            core.interaction_gen = core.interaction_gen.wrapping_add(1);
             let quick = core.quick_pending;
             core.quick_pending = false;
             core.quick_show_dispatched = false;
@@ -699,6 +704,7 @@ fn arm_quick(core: &mut Core, mode: Mode) {
         return; // overlay is already loading; do not re-arm
     }
     core.quick_pending = true;
+    core.interaction_gen = core.interaction_gen.wrapping_add(1);
     core.quick_mode = mode;
     core.quick_deadline = std::time::Instant::now() + std::time::Duration::from_millis(core.quick_delay_ms);
 }

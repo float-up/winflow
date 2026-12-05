@@ -221,6 +221,7 @@ extern "C" {
         bitmapInfo: u32,
     ) -> CGContextRef;
     pub fn CGBitmapContextCreateImage(context: CGContextRef) -> CGImageRef;
+    pub fn CGBitmapContextGetData(context: CGContextRef) -> *mut c_void;
     pub fn CGContextDrawImage(context: CGContextRef, rect: CGRect, image: CGImageRef);
     pub fn CGContextTranslateCTM(context: CGContextRef, tx: f64, ty: f64);
     pub fn CGContextScaleCTM(context: CGContextRef, sx: f64, sy: f64);
@@ -688,8 +689,9 @@ pub unsafe fn cg_image_size(img: CGImageRef) -> (usize, usize) {
 }
 
 /// Capture a single window and downscale it to a thumbnail of height
-/// `target_h_px` pixels (returns +1 CGImage, or NULL on failure).
-pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> CGImageRef {
+/// `target_h_px` pixels (returns +1 CGImage, or NULL on failure, plus whether
+/// the image is almost black). Darkness is a retry hint, never proof of failure.
+pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> (CGImageRef, bool) {
     let img = CGWindowListCreateImage(
         CGRect::null(),
         KCG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
@@ -697,15 +699,17 @@ pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> CGImag
         KCG_WINDOW_IMAGE_OPTION_BOUNDS_IGNORE_FRAMING,
     );
     if img.is_null() {
-        return std::ptr::null();
+        return (std::ptr::null(), false);
     }
     let (sw, sh) = cg_image_size(img);
     if sw == 0 || sh == 0 {
         CFRelease(img);
-        return std::ptr::null();
+        return (std::ptr::null(), false);
     }
-    let tw = ((sw as f64 * target_h_px as f64 / sh as f64).round() as usize).max(1);
-    let th = target_h_px.max(1);
+    // Bound unusually wide windows before allocating; preserve aspect ratio.
+    let scale = (target_h_px.max(1) as f64 / sh as f64).min(4096.0 / sw as f64);
+    let tw = (sw as f64 * scale).round().max(1.0) as usize;
+    let th = (sh as f64 * scale).round().max(1.0) as usize;
     let space = CGColorSpaceCreateDeviceRGB();
     let ctx = CGBitmapContextCreate(
         std::ptr::null_mut(),
@@ -714,12 +718,12 @@ pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> CGImag
         8,
         tw * 4,
         space,
-        KCG_BITMAP_INFO_PREMULTIPLIED_LAST,
+        KCG_BITMAP_INFO_PREMULTIPLIED_LAST | (4 << 12), // kCGBitmapByteOrder32Big (RGBA)
     );
     if ctx.is_null() {
         CGColorSpaceRelease(space);
         CFRelease(img);
-        return std::ptr::null();
+        return (std::ptr::null(), false);
     }
     // NOTE: the CGWindowListCreateImage output is already in the correct
     // top-down orientation for CGBitmapContextCreateImage read-back. The old
@@ -728,11 +732,62 @@ pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> CGImag
     // High-quality resampling keeps the downscaled thumbnail sharp.
     CGContextSetInterpolationQuality(ctx, KCG_INTERPOLATION_HIGH);
     CGContextDrawImage(ctx, CGRect::new(0.0, 0.0, tw as f64, th as f64), img);
-    let out = CGBitmapContextCreateImage(ctx);
+    // Big-endian RGBA makes alpha byte 3 explicit. A readable opaque black
+    // window is valid; only an entirely transparent frame is rejected.
+    let data = CGBitmapContextGetData(ctx);
+    let bytes = if data.is_null() { &[][..] } else {
+        std::slice::from_raw_parts(data.cast::<u8>(), tw * th * 4)
+    };
+    let valid = rgba_has_content(bytes);
+    let dark = valid && bytes.chunks_exact(4).step_by(16)
+        .all(|p| p[0] <= 3 && p[1] <= 3 && p[2] <= 3);
+    let out = if valid { CGBitmapContextCreateImage(ctx) } else { std::ptr::null() };
     CGContextRelease(ctx);
     CGColorSpaceRelease(space);
     CFRelease(img);
-    out
+    (out, dark)
+}
+
+fn rgba_has_content(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(4).any(|pixel| pixel[3] != 0)
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    #[test]
+    fn transparent_failure_is_rejected_but_black_windows_are_valid() {
+        assert!(!rgba_has_content(&[0; 32]));
+        assert!(rgba_has_content(&[0, 0, 0, 255]));
+        assert!(rgba_has_content(&[0, 0, 0, 0, 1, 2, 3, 128]));
+    }
+    #[test]
+    fn core_graphics_context_really_uses_rgba_alpha_byte() {
+        unsafe {
+            let space = CGColorSpaceCreateDeviceRGB();
+            let ctx = CGBitmapContextCreate(std::ptr::null_mut(), 2, 1, 8, 8, space,
+                KCG_BITMAP_INFO_PREMULTIPLIED_LAST | (4 << 12));
+            assert!(!ctx.is_null());
+            let data = CGBitmapContextGetData(ctx).cast::<u8>();
+            let bytes = std::slice::from_raw_parts_mut(data, 8);
+            assert!(!rgba_has_content(bytes));
+            bytes[3] = 255;
+            let image = CGBitmapContextCreateImage(ctx);
+            assert!(!image.is_null());
+            let dest = CGBitmapContextCreate(std::ptr::null_mut(), 2, 1, 8, 8, space,
+                KCG_BITMAP_INFO_PREMULTIPLIED_LAST | (4 << 12));
+            assert!(!dest.is_null());
+            CGContextDrawImage(dest, CGRect::new(0.0, 0.0, 2.0, 1.0), image);
+            let result = std::slice::from_raw_parts(CGBitmapContextGetData(dest).cast::<u8>(), 8);
+            assert!(rgba_has_content(result));
+            assert_eq!(result[3], 255);
+            assert_eq!(&result[..3], &[0, 0, 0]);
+            cf_release(image);
+            CGContextRelease(dest);
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(space);
+        }
+    }
 }
 
 /// Read an AX element's position/size via AXValue, in global display coords.

@@ -83,6 +83,10 @@ cargo build --release
 
 开发调试：
 
+反复构建测试推荐使用 `./dev.sh test` 和 `./dev.sh run`。固定证书签名、首次授权、
+独立开发应用和桌面/休眠回归流程见 [开发测试指南](docs/testing.md)。
+ad-hoc 签名无法可靠保证修改二进制后继续复用权限。
+
 ```bash
 ./target/release/winflow --show               # 2 秒后弹一次切换器
 ./target/release/winflow --panel              # 2 秒后弹出设置面板

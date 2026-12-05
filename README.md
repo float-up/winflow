@@ -55,6 +55,11 @@ The icon source lives in `assets/icon.png` — replace it and re-package.
 
 Development / debugging:
 
+For repeated builds with a stable signing identity, use `./dev.sh test` and
+`./dev.sh run`. See [the development testing guide](docs/testing.md) for the
+one-time certificate setup, permission reuse, and desktop/sleep regression checks.
+Ad-hoc signing does not reliably preserve permissions across changed binaries.
+
 Event-tap startup, recovery, slow callbacks, and failures are recorded in `~/Library/Logs/winflow.log` (`WINFLOW_LOG_FILE` overrides the path). Logging uses a bounded queue and background writes; files rotate at 1 MiB with one previous file retained. Disabled taps are automatically re-enabled and modifier state is reconciled; a 500 ms watchdog checks for missed notifications.
 
 ```bash

@@ -1,188 +1,320 @@
-//! Background thumbnail capture: a scheduler thread walks the tracked window
-//! set on a timer, and a small pool of workers grab + downscale window images
-//! into a shared cache. Results are pushed to the main thread as `ThumbUpdated`.
-
-use crate::ffi;
+//! Two capture workers, one scheduler/publisher. Failed or obsolete results
+//! never replace a good frame. Visibility controls work, not cache lifetime.
+use crate::{ffi, util};
 use crate::state::{Core, MainCmd};
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub struct Thumb {
-    /// +1 CGImage (caller releases via cf_release).
     pub image: ffi::CgImage,
     pub at: Instant,
-    /// Monotonic generation, used by the main thread to invalidate NSImage caches.
     pub gen: u64,
-    /// False for a first (possibly partial) capture; true once a confirm shot
-    /// has re-captured it after the window had time to settle.
-    pub confirmed: bool,
+    pub epoch: u64,
+    pub used: Instant,
+    pub bytes: usize,
+    pub pid: i32,
+}
+impl Drop for Thumb {
+    fn drop(&mut self) { unsafe { ffi::cf_release(self.image.0) }; }
 }
 
-pub type ThumbCache = HashMap<u32, Thumb>;
+pub struct ThumbCache {
+    entries: HashMap<u32, Thumb>,
+    pub epoch: u64,
+    pub paused: bool,
+    pub resume_at: Instant,
+}
+impl Deref for ThumbCache {
+    type Target = HashMap<u32, Thumb>;
+    fn deref(&self) -> &Self::Target { &self.entries }
+}
+impl DerefMut for ThumbCache {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.entries }
+}
+impl Default for ThumbCache { fn default() -> Self { Self::new() } }
+impl ThumbCache {
+    pub fn new() -> Self {
+        Self { entries: HashMap::new(), epoch: 0, paused: false, resume_at: Instant::now() }
+    }
+    /// Called on main without Core held. The same write lock serializes this
+    /// invalidation with publication, so no stale worker can overwrite it.
+    pub fn invalidate(&mut self, paused: bool) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.paused = paused;
+        self.resume_at = Instant::now() + Duration::from_millis(300);
+    }
+    fn accepts(&self, epoch: u64) -> bool { !self.paused && self.epoch == epoch }
 
+    fn publish(&mut self, job: Job, image: Option<Thumb>) -> bool {
+        if !self.accepts(job.epoch) { return false; }
+        if let Some(image) = image {
+            self.entries.insert(job.id, image);
+            true
+        } else { false }
+    }
+
+    /// Dormant Spaces retain good frames under a hard pixel-byte budget.
+    /// Prefer active windows, but even those cannot exceed the hard cap.
+    pub fn prune(&mut self, active: &HashSet<u32>, now: Instant) -> usize {
+        let before = self.len();
+        self.entries.retain(|id, th| active.contains(id) || now.duration_since(th.used) < CACHE_TTL);
+        let mut total: usize = self.values().map(|th| th.bytes).sum();
+        if total > CACHE_BYTES {
+            let mut order: Vec<_> = self.iter().map(|(id, th)| (*id, active.contains(id), th.used)).collect();
+            order.sort_by_key(|(_, active, used)| (*active, *used));
+            for (id, _, _) in order {
+                if total <= CACHE_BYTES { break; }
+                if let Some(th) = self.entries.remove(&id) { total -= th.bytes; }
+            }
+        }
+        before - self.len()
+    }
+}
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CACHE_TTL: Duration = Duration::from_secs(300);
 static GEN: AtomicU64 = AtomicU64::new(0);
 
-/// How long a freshly captured window is given to settle before a one-time
-/// confirm re-capture replaces the (possibly partial) first frame.
-const SETTLE: Duration = Duration::from_millis(50);
+#[derive(Clone, Copy)]
+struct Job { id: u32, pid: i32, epoch: u64 }
+struct ResultFrame { job: Job, image: Option<Thumb>, dark: bool, elapsed: Duration }
 
-struct Job {
-    id: u32,
+#[derive(Clone, Copy)]
+struct Retry { failures: u32, at: Instant }
+impl Retry {
+    fn failed(previous: Option<Self>, now: Instant) -> Self {
+        let failures = previous.map_or(1, |p| p.failures.saturating_add(1));
+        let delay = match failures { 1 => 200, 2 => 500, 3 => 1000, 4 => 2000, _ => 5000 };
+        Self { failures, at: now + Duration::from_millis(delay) }
+    }
 }
 
-pub fn start(
-    cfg: crate::config::Config,
-    shared: Arc<Mutex<Core>>,
-    thumbs: Arc<RwLock<ThumbCache>>,
-    thumb_px_h: usize,
-) {
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+fn capture_due(th: Option<&Thumb>, retry: Option<&Retry>, pid: i32,
+    epoch: u64, now: Instant, interval: Duration) -> bool {
+    if let Some(retry) = retry {
+        now >= retry.at || (retry.failures == 0
+            && th.is_some_and(|th| now.duration_since(th.at) >= interval))
+    } else {
+        th.is_none_or(|th| th.pid != pid || th.epoch != epoch || now.duration_since(th.at) >= interval)
+    }
+}
+
+pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
+    thumbs: Arc<RwLock<ThumbCache>>, thumb_px_h: usize) {
+    let (tx, rx) = mpsc::sync_channel::<Job>(2);
     let rx = Arc::new(Mutex::new(rx));
-    let in_flight = Arc::new(Mutex::new(HashSet::<u32>::new()));
+    let (done_tx, done_rx) = mpsc::channel::<ResultFrame>();
     for _ in 0..2 {
         let rx = rx.clone();
-        let thumbs = thumbs.clone();
-        let in_flight = in_flight.clone();
-        std::thread::spawn(move || worker(rx, thumbs, in_flight, thumb_px_h));
+        let done = done_tx.clone();
+        let cache = thumbs.clone();
+        std::thread::spawn(move || loop {
+            let Ok(job) = rx.lock().unwrap().recv() else { return };
+            let started = Instant::now();
+            let valid = cache.read().unwrap().accepts(job.epoch);
+            let (raw, dark) = if valid { unsafe { ffi::capture_window_image(job.id, thumb_px_h) } }
+                else { (std::ptr::null(), false) };
+            let image = if raw.is_null() { None } else {
+                let (w, h) = unsafe { ffi::cg_image_size(raw) };
+                Some(Thumb { image: ffi::CgImage(raw), at: Instant::now(), used: Instant::now(),
+                    gen: GEN.fetch_add(1, Ordering::Relaxed) + 1, epoch: job.epoch, bytes: w * h * 4, pid: job.pid })
+            };
+            if done.send(ResultFrame { job, image, dark, elapsed: started.elapsed() }).is_err() { return; }
+        });
     }
     std::thread::spawn(move || {
-        let mut last_stale_pass = Instant::now();
-        let mut last_resync = Instant::now();
+        let mut epoch = u64::MAX;
+        let mut last_resync = Instant::now() - Duration::from_secs(10);
+        let mut last_gc = Instant::now();
+        let mut stable = crate::lifecycle::StableSet::new(Instant::now());
+        let mut settling = false;
+        let mut tracked = Vec::new();
+        let mut owners = HashMap::new();
+        let mut in_flight = HashSet::new();
+        let mut retries: HashMap<u32, Retry> = HashMap::new();
         loop {
-            // Poll quickly so `refresh_all` (startup warm-up / overlay just
-            // opened) is acted on almost immediately instead of waiting for
-            // the next full capture-interval pass.
             std::thread::sleep(Duration::from_millis(50));
-            let (interval, refresh_all, resync, mut tracked) = {
-                let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    Duration::from_millis(core.capture_interval_ms.max(200)),
-                    std::mem::take(&mut core.refresh_all),
-                    !core.visible && last_resync.elapsed() >= Duration::from_secs(10),
-                    core.tracked.clone(),
-                )
+            let now = Instant::now();
+            let (current, paused, resume_at) = {
+                let cache = thumbs.read().unwrap();
+                (cache.epoch, cache.paused, cache.resume_at)
             };
-            // System enumeration can block. Neither it nor thumbnail lock
-            // waits may hold Core, which the HID callback needs immediately.
-            if resync {
-                last_resync = Instant::now();
-                let fresh = crate::windows::onscreen_window_ids(&cfg, std::process::id());
-                tracked = merge_resync(&shared, fresh);
+            if current != epoch {
+                epoch = current;
+                retries.clear();
+                // Startup tracked windows are already collected by main;
+                // preserve the ~50ms first prewarm. Recovery must settle.
+                settling = epoch != 0;
+                stable = crate::lifecycle::StableSet::new(now);
+                util::log(&format!("capture environment epoch={epoch} paused={paused}"));
             }
-            let stale_due = last_stale_pass.elapsed() >= interval;
-            let thumbs_r = thumbs.read().unwrap();
-            let provisional_due = tracked.iter().any(|id| {
-                thumbs_r.get(id).is_some_and(|th| !th.confirmed && th.at.elapsed() >= SETTLE)
-            });
-            let capture = refresh_all || stale_due || provisional_due;
-
-            let jobs = if capture {
-                // Only a periodic stale pass advances the interval clock. A
-                // wake/desktop-change pass must not, otherwise a busy user
-                // (frequent ⌘Tab) could keep pushing the periodic refresh out
-                // indefinitely and stale thumbnails would never refresh.
-                if stale_due {
-                    last_stale_pass = Instant::now();
-                }
-                let mut jobs: Vec<Job> = Vec::new();
-                for id in &tracked {
-                    match thumbs_r.get(id) {
-                        None => {
-                            if in_flight.lock().unwrap().insert(*id) {
-                                jobs.push(Job { id: *id });
-                            }
-                        }
-                        Some(th) => {
-                            let provisional = !th.confirmed && th.at.elapsed() >= SETTLE;
-                            let stale = stale_due && th.at.elapsed() > interval;
-                            if (provisional || stale)
-                                && in_flight.lock().unwrap().insert(*id)
-                            {
-                                jobs.push(Job { id: *id });
-                            }
-                        }
-                    }
-                }
-                jobs
-            } else {
-                Vec::new()
+            let interval = {
+                let mut core = shared.lock().unwrap();
+                let requested = std::mem::take(&mut core.refresh_all);
+                if requested { last_resync = now - Duration::from_secs(10); }
+                Duration::from_millis(core.capture_interval_ms.max(200))
             };
-            drop(thumbs_r);
-            for j in jobs {
-                let _ = tx.send(j);
+            while let Ok(result) = done_rx.try_recv() {
+                in_flight.remove(&(result.job.epoch, result.job.id));
+                let mut cache = thumbs.write().unwrap();
+                if !cache.accepts(result.job.epoch) {
+                    util::log(&format!("capture discard obsolete id={} epoch={}", result.job.id, result.job.epoch));
+                    continue;
+                }
+                // During recovery allow a genuinely black window after three
+                // short retries. Until then keep its previous valid preview.
+                let recovery = cache.get(&result.job.id).is_none_or(|th| th.epoch != epoch);
+                let failures = retries.get(&result.job.id).map_or(0, |r| r.failures);
+                let suspicious = defer_dark_frame(result.dark, recovery, failures);
+                let success = if suspicious { false } else { cache.publish(result.job, result.image) };
+                if success {
+                    let active = tracked.iter().copied().collect();
+                    let removed = cache.prune(&active, now);
+                    if removed != 0 { util::log(&format!("thumbnail cache evicted={removed} (publish budget)")); }
+                }
+                drop(cache);
+                if success {
+                    // Confirm a new/recovered frame once after surfaces settle.
+                    let delay = if recovery { Duration::from_millis(250) } else { interval };
+                    retries.insert(result.job.id, Retry { failures: 0, at: now + delay });
+                    util::log(&format!("capture ok id={} epoch={epoch} ms={}", result.job.id, result.elapsed.as_millis()));
+                    crate::state::dispatch_main(MainCmd::ThumbUpdated(result.job.id));
+                } else {
+                    let retry = Retry::failed(retries.get(&result.job.id).copied(), now);
+                    // Log early attempts and sparse persistent failures, not every poll.
+                    if retry.failures <= 4 || retry.failures % 12 == 0 {
+                        util::log(&format!("capture unavailable/transparent/dark id={} attempt={} retry_ms={}",
+                            result.job.id, retry.failures, retry.at.duration_since(now).as_millis()));
+                    }
+                    retries.insert(result.job.id, retry);
+                }
+            }
+            if paused || now < resume_at { continue; }
+            if settling || last_resync.elapsed() >= Duration::from_secs(10) {
+                // No Core/cache lock during window-server enumeration.
+                let fresh_owners = crate::windows::onscreen_window_owners(&cfg, std::process::id());
+                let mut fresh: Vec<_> = fresh_owners.keys().copied().collect();
+                fresh.sort_unstable();
+                if thumbs.read().unwrap().epoch != epoch { continue; }
+                if settling && !stable.observe(&fresh, now) { continue; }
+                settling = false;
+                last_resync = now;
+                tracked = fresh;
+                retries.retain(|id, _| owners.get(id) == fresh_owners.get(id));
+                owners = fresh_owners;
+                shared.lock().unwrap().tracked = tracked.clone();
+                retries.retain(|id, _| tracked.contains(id));
+            }
+            let mut active: HashSet<_> = tracked.iter().copied().collect();
+            // Main thread can add freshly collected windows between resyncs.
+            let visible = {
+                let core = shared.lock().unwrap();
+                if core.visible { core.items.iter().map(|i| (i.id, i.pid)).collect::<Vec<_>>() } else { Vec::new() }
+            };
+            active.extend(visible.iter().map(|(id, _)| *id));
+            for (id, pid) in &visible { owners.insert(*id, *pid); }
+            let cache = thumbs.read().unwrap();
+            // Prioritize the displayed cards over other monitors' warm-up.
+            let mut candidates: Vec<_> = visible.into_iter().map(|(id, _)| id).collect();
+            for id in &tracked {
+                if !candidates.contains(id) { candidates.push(*id); }
+            }
+            for id in candidates {
+                if in_flight.len() >= 2 { break; }
+                if in_flight.contains(&(epoch, id)) { continue; }
+                let pid = owners[&id];
+                let due = capture_due(cache.get(&id), retries.get(&id), pid, epoch, now, interval);
+                if due {
+                    in_flight.insert((epoch, id));
+                    if tx.try_send(Job { id, pid, epoch }).is_err() { in_flight.remove(&(epoch, id)); }
+                }
+            }
+            drop(cache);
+            if last_gc.elapsed() >= Duration::from_secs(1) {
+                last_gc = now;
+                let removed = thumbs.write().unwrap().prune(&active, now);
+                if removed != 0 { util::log(&format!("thumbnail cache evicted={removed} (TTL/budget)")); }
             }
         }
     });
 }
 
-/// A show may complete during enumeration. Preserve its warm set and refresh
-/// request instead of overwriting it with an older CG snapshot.
-fn merge_resync(shared: &Mutex<Core>, mut fresh: Vec<u32>) -> Vec<u32> {
-    let mut core = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if core.visible || core.refresh_all || core.quick_pending || core.quick_show_dispatched {
-        fresh.extend_from_slice(&core.tracked);
-        fresh.sort_unstable();
-        fresh.dedup();
-    }
-    core.tracked = fresh;
-    core.tracked.clone()
-}
-
-fn worker(
-    rx: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
-    thumbs: Arc<RwLock<ThumbCache>>,
-    in_flight: Arc<Mutex<HashSet<u32>>>,
-    thumb_px_h: usize,
-) {
-    loop {
-        let job = rx.lock().unwrap().recv();
-        let Ok(job) = job else { return };
-        let img = unsafe { ffi::capture_window_image(job.id, thumb_px_h) };
-        in_flight.lock().unwrap().remove(&job.id);
-        if img.is_null() {
-            continue;
-        }
-        let gen = GEN.fetch_add(1, Ordering::Relaxed) + 1;
-        let existed = {
-            let t = thumbs.read().unwrap();
-            t.contains_key(&job.id)
-        };
-        let old = {
-            let mut t = thumbs.write().unwrap();
-            // First capture of a window is provisional (may be partial); any
-            // re-capture (confirm or stale refresh) is confirmed.
-            t.insert(job.id, Thumb { image: ffi::CgImage(img), at: Instant::now(), gen, confirmed: existed })
-        };
-        if let Some(o) = old {
-            unsafe { ffi::cf_release(o.image.0) };
-        }
-        crate::state::dispatch_main(MainCmd::ThumbUpdated(job.id));
-    }
+fn defer_dark_frame(dark: bool, recovery: bool, failures: u32) -> bool {
+    dark && recovery && failures < 3
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    fn thumb(at: Instant, epoch: u64, bytes: usize) -> Thumb {
+        Thumb { image: ffi::CgImage(std::ptr::null()), at, used: at, gen: 1, epoch, bytes, pid: 10 }
+    }
     #[test]
-    fn resync_preserves_new_show_windows_and_refresh_request() {
-        let shared = Mutex::new(Core::new(true));
-        {
-            let mut core = shared.lock().unwrap();
-            core.tracked = vec![1, 2];
-            core.refresh_all = true;
+    fn failed_or_old_capture_never_replaces_last_good_frame() {
+        let now = Instant::now();
+        let mut c = ThumbCache::new();
+        c.insert(1, thumb(now, 0, 10));
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 0 }, None));
+        c.invalidate(false);
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 0 }, Some(thumb(now, 0, 99))));
+        assert_eq!(c[&1].bytes, 10);
+        assert!(c.publish(Job { id: 1, pid: 10, epoch: 1 }, Some(thumb(now, 1, 20))));
+        assert_eq!(c[&1].bytes, 20);
+        c.invalidate(true);
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 2 }, Some(thumb(now, 2, 30))));
+        assert_eq!(c[&1].bytes, 20);
+    }
+    #[test]
+    fn retry_deadlines_back_off_without_waiting_for_periodic_capture() {
+        let now = Instant::now();
+        let mut previous = None;
+        for ms in [200, 500, 1000, 2000, 5000, 5000] {
+            let retry = Retry::failed(previous, now);
+            assert_eq!(retry.at.duration_since(now), Duration::from_millis(ms));
+            previous = Some(retry);
         }
-        assert_eq!(merge_resync(&shared, vec![1, 3]), vec![1, 2, 3]);
-        assert!(shared.lock().unwrap().refresh_all);
-        {
-            let mut core = shared.lock().unwrap();
-            core.refresh_all = false;
-            core.visible = true;
-        }
-        assert_eq!(merge_resync(&shared, vec![1]), vec![1, 2, 3]);
-        shared.lock().unwrap().visible = false;
-        assert_eq!(merge_resync(&shared, vec![1]), vec![1], "idle resync prunes closed windows");
+    }
+    #[test]
+    fn opaque_black_recovery_is_retried_but_not_permanently_rejected() {
+        assert!(defer_dark_frame(true, true, 0));
+        assert!(defer_dark_frame(true, true, 2));
+        assert!(!defer_dark_frame(true, true, 3));
+        assert!(!defer_dark_frame(true, false, 0));
+        assert!(!defer_dark_frame(false, true, 0));
+    }
+    #[test]
+    fn wake_failure_then_success_recovers_before_45_second_interval() {
+        let t = Instant::now();
+        let interval = Duration::from_secs(45);
+        let mut c = ThumbCache::new();
+        c.insert(1, thumb(t, 0, 10));
+        assert!(!capture_due(c.get(&1), None, 10, 0, t, interval));
+        c.invalidate(false);
+        assert!(capture_due(c.get(&1), None, 10, 1, t, interval));
+        assert!(!c.publish(Job { id: 1, pid: 10, epoch: 1 }, None));
+        let retry = Retry::failed(None, t);
+        assert!(!capture_due(c.get(&1), Some(&retry), 10, 1, t, interval));
+        let later = t + Duration::from_millis(200);
+        assert!(capture_due(c.get(&1), Some(&retry), 10, 1, later, interval));
+        assert!(c.publish(Job { id: 1, pid: 10, epoch: 1 }, Some(thumb(later, 1, 20))));
+        assert_eq!(c[&1].bytes, 20);
+        assert!(!capture_due(c.get(&1), None, 10, 1, later, interval));
+        assert!(capture_due(None, None, 10, 1, later, interval), "new windows prewarm immediately");
+        assert!(capture_due(c.get(&1), None, 20, 1, later, interval), "reused id requires a new frame");
+        assert!(!capture_due(c.get(&1), Some(&retry), 20, 1, t, interval), "PID mismatch respects backoff");
+    }
+    #[test]
+    fn space_switch_retains_frames_but_ttl_and_byte_budget_are_bounded() {
+        let now = Instant::now();
+        let mut c = ThumbCache::new();
+        c.insert(1, thumb(now - Duration::from_secs(10), 0, CACHE_BYTES / 2));
+        c.insert(2, thumb(now, 0, CACHE_BYTES / 2));
+        assert_eq!(c.prune(&HashSet::from([2]), now), 0);
+        c.insert(3, thumb(now, 0, CACHE_BYTES / 2));
+        assert_eq!(c.prune(&HashSet::from([2, 3]), now), 1);
+        assert!(!c.contains_key(&1));
+        assert_eq!(c.prune(&HashSet::new(), now + CACHE_TTL), 2);
     }
 }

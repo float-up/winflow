@@ -58,6 +58,12 @@ hjkl / 方向键 / 鼠标 多种切换方式。
    **启动即预热**：`main()` 在启动时把当前可见窗口写入 `core.tracked`
    并置 `refresh_all`，调度线程首轮（~50ms）立即截取；叠加层未打开期间
    每 ~10s 重同步 `tracked` 到屏幕上的窗口，保证首次唤出不空白、不卡顿。
+   `tracked` 仅控制预热；离开 Space 不删除有效缩略图。像素缓存采用
+   32MiB 预算与非活跃窗口 5 分钟 TTL，优先保留当前窗口，按窗口 ID + PID
+   校验归属。失败/透明帧不覆盖旧图，独立按 200/500/1000/2000ms 重试，
+   后续最多每 5s 一次；恢复期近黑图有限重试，不能永久拒绝真实黑色窗口。
+   系统/屏幕休眠、会话非活跃暂停截图；恢复和 Space 通知使截图 epoch
+   失效，等待窗口集合稳定后刷新，不等待正常 45s 周期。旧结果禁止回写。
    间隔可在菜单栏「配置…」面板调整（1–3600s），**持久化到
    `~/Library/Application Support/winflow/settings.conf`，重启生效保持**。
 9. **多种切换输入**：Tab（下一个）/ Shift+Tab（上一个）、hjkl、方向键、
@@ -140,6 +146,9 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   AX raise/focus、App 激活回退。
 - `capture.rs` — 后台截图调度（启动预热 + 空闲时重同步 tracked）+ worker
   池 + `ThumbCache`。
+- `lifecycle.rs` — 主线程注册 Workspace 通知，回调仅派发 Rust 命令；
+  独立暂停原因、窗口集合 250ms 去抖。ShowReady 同时校验唤出代次和
+  ⌘ 交互代次；过渡期间保持面板尺寸但清除旧桌面的可激活条目。
 - `layout.rs` — 纯数学网格布局（等高/变宽、行打包、边界环绕导航、
   命中测试）。坐标一律 bottom-left（AppKit 风格）。
 - `state.rs` — `Core`（共享状态、LRU、模式）、`MainCmd` 命令、

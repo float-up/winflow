@@ -278,14 +278,17 @@ fn sanitize(wins: &mut Vec<Win>, cfg: &Config) {
 /// shows; exactness is not required because `collect()` runs again on every
 /// show (and its refresh captures anything missing).
 pub fn onscreen_window_ids(cfg: &Config, our_pid: u32) -> Vec<u32> {
-    let mut ids: Vec<u32> = all_windows()
+    let mut ids: Vec<u32> = onscreen_window_owners(cfg, our_pid).into_keys().collect();
+    ids.sort_unstable();
+    ids
+}
+
+pub fn onscreen_window_owners(cfg: &Config, our_pid: u32) -> HashMap<u32, i32> {
+    all_windows()
         .iter()
         .filter(|w| w.pid != our_pid as i32 && basic_ok(w, cfg))
-        .map(|w| w.id)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+        .map(|w| (w.id, w.pid))
+        .collect()
 }
 
 /// True when the window's center lies inside `b` (x, y, w, h in global CG

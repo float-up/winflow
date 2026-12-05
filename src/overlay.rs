@@ -81,6 +81,12 @@ pub struct AppInner {
     last_window_ids: Vec<u32>,
     /// Transient hint drawn in the overlay (tag feedback / first-`p` cue).
     hint: Option<(String, Instant)>,
+    show_gen: u64,
+    pending_show: Option<(Mode, bool)>,
+    suspension: crate::lifecycle::Suspension,
+    transition: Option<crate::lifecycle::StableSet>,
+    environment_check: bool,
+    transition_selection: Option<u32>,
 }
 
 /// Cached result of a `windows::collect` call (see `COLLECT_CACHE_TTL`).
@@ -164,6 +170,12 @@ pub fn init_app(cfg: Config, shared: Arc<Mutex<Core>>, thumbs: Arc<RwLock<ThumbC
         display_id: 0,
         last_window_ids: Vec::new(),
         hint: None,
+        show_gen: 0,
+        pending_show: None,
+        suspension: crate::lifecycle::Suspension::default(),
+        transition: None,
+        environment_check: false,
+        transition_selection: None,
     }));
 }
 
@@ -254,6 +266,7 @@ impl AppInner {
             MainCmd::OpenPanel => crate::menubar::open_panel_for_test(),
             MainCmd::PermDialog => crate::permissions::prompt_for_test(),
             MainCmd::Tick => self.tick(),
+            MainCmd::Lifecycle(event) => self.lifecycle(event),
             MainCmd::Quit => {
                 unsafe {
                     let app = NSApplication::sharedApplication(mtm());
@@ -266,6 +279,20 @@ impl AppInner {
     // ---------- show / hide ----------
 
     fn show(&mut self, mode: Mode, require_cmd_held: bool) {
+        if self.suspension.paused() { return; }
+        if require_cmd_held && !self.shared.lock().unwrap().cmd_held { return; }
+        self.show_gen = self.show_gen.wrapping_add(1);
+        self.pending_show = Some((mode, require_cmd_held));
+        // An idle Space notification may arrive just before the hotkey; do
+        // not collect from the animation's first transient window snapshot.
+        if self.environment_check && self.transition.is_none() {
+            self.display_id = windows::focus_snapshot().and_then(|f| f.display_id)
+                .unwrap_or_else(|| unsafe { ffi::cursor_display() });
+            self.begin_transition();
+        }
+        if self.transition.is_some() { return; }
+        let show_gen = self.show_gen;
+        let interaction_gen = self.shared.lock().unwrap().interaction_gen;
         self.ensure_panel();
         self.warn_permissions();
         // A fresh overlay starts without a stale hint from a previous session.
@@ -310,6 +337,7 @@ impl AppInner {
         let our_pid = std::process::id();
         std::thread::spawn(move || {
             let dbounds = unsafe { ffi::display_bounds(display_id) };
+            let last_window_ids = dbounds.map(windows::display_window_ids).unwrap_or_default();
             let items = windows::collect(&cfg, mode, our_pid, dbounds.as_ref(), app_scope.as_ref());
             let front_window = focused_window
                 .filter(|id| items.iter().any(|i| i.id == *id))
@@ -317,10 +345,9 @@ impl AppInner {
                     prev_app_pid
                         .and_then(|p| items.iter().find(|i| i.pid == p).map(|i| i.id))
                 });
-            let last_window_ids = dbounds
-                .map(windows::display_window_ids)
-                .unwrap_or_default();
             crate::state::dispatch_main(MainCmd::ShowReady(ShowData {
+                show_gen,
+                interaction_gen,
                 mode,
                 display_id,
                 items,
@@ -340,13 +367,29 @@ impl AppInner {
             // in flight — drop the result so the overlay doesn't pop up after
             // the user let go. Similarly drop a result whose mode no longer
             // matches (a newer show re-targeted the switcher meanwhile).
-            if (data.require_cmd_held && !core.cmd_held) || core.mode != data.mode {
+            if !accept_show(self.show_gen, data.show_gen, core.interaction_gen, data.interaction_gen)
+                || self.transition.is_some() || self.suspension.paused()
+                || (data.require_cmd_held && !core.cmd_held) || core.mode != data.mode {
                 return;
             }
+        }
+        self.pending_show = None;
+        // Collection and fingerprint must describe the same settled desktop.
+        let current = unsafe { ffi::display_bounds(data.display_id) }
+            .map(windows::display_window_ids).unwrap_or_default();
+        if current != data.last_window_ids {
+            self.pending_show = Some((data.mode, data.require_cmd_held));
+            self.begin_transition();
+            return;
         }
         self.display_id = data.display_id;
         self.front_window = data.front_window;
         self.last_window_ids = data.last_window_ids;
+        let hits = {
+            let cache = self.thumbs.read().unwrap();
+            data.items.iter().filter(|it| cache.get(&it.id).is_some_and(|th| th.pid == it.pid)).count()
+        };
+        util::log(&format!("overlay show windows={} cache_hits={hits} generation={}", data.items.len(), self.show_gen));
         {
             let mut core = self.shared.lock().unwrap();
             core.items = data.items;
@@ -393,6 +436,9 @@ impl AppInner {
         self.layout_items(sel_id);
         {
             let mut core = self.shared.lock().unwrap();
+            if data.require_cmd_held && (!core.cmd_held || core.interaction_gen != data.interaction_gen) {
+                return;
+            }
             core.selection = 0;
             core.hover = None;
             core.visible = true;
@@ -413,7 +459,7 @@ impl AppInner {
     /// Re-query windows and store them in `core.items` (raw CG order) plus
     /// bookkeeping (frontmost window, fingerprint, tracked, refresh flag).
     /// Ordering/layout is done separately by `layout_items`.
-    fn collect_items(&mut self) {
+    fn collect_items(&mut self) -> bool {
         let mode = self.shared.lock().unwrap().mode;
         // Keep the display chosen when the overlay opened. The fallback path
         // is only for an uninitialized/dev-triggered recollect.
@@ -426,6 +472,7 @@ impl AppInner {
         };
         self.display_id = display;
         let dbounds = unsafe { ffi::display_bounds(display) };
+        let before = dbounds.map(windows::display_window_ids).unwrap_or_default();
         if let Some(scope) = &mut self.app_scope {
             scope.refresh(mtm());
         }
@@ -436,27 +483,24 @@ impl AppInner {
             dbounds.as_ref(),
             self.app_scope.as_ref(),
         );
+        let after = dbounds.map(windows::display_window_ids).unwrap_or_default();
+        if before != after { return false; }
         // The freshly collected list is in CG order (front-to-back); capture
         // the frontmost window of the front app BEFORE any MRU reorder.
         self.front_window = self
             .prev_app_pid
             .and_then(|p| items.iter().find(|i| i.pid == p).map(|i| i.id));
         // Remember the visible-window fingerprint for desktop-change detection.
-        self.last_window_ids = dbounds
-            .map(windows::display_window_ids)
-            .unwrap_or_default();
+        self.last_window_ids = after;
         let mut core = self.shared.lock().unwrap();
         core.items = items;
-        // Merge the current display's windows into the warm set instead of
-        // replacing it. Replacing scoped `tracked` to one display, so the 1s
-        // GC would evict other displays' thumbnails and the next show on a
-        // different display had to re-capture everything (visible stutter).
-        // The idle re-sync still rebuilds `tracked` from the global on-screen
-        // set every ~10s, which prunes closed windows.
+        // Merge the current display into the warm set; capture resyncs all
+        // displays. Cache lifetime is independent of this visibility set.
         let mut ids: HashSet<u32> = core.tracked.iter().copied().collect();
         ids.extend(core.items.iter().map(|i| i.id));
         core.tracked = ids.into_iter().collect();
         core.refresh_all = true;
+        true
     }
 
     /// Order `core.items` (selection/active/MRU) and rebuild layout rects.
@@ -471,6 +515,10 @@ impl AppInner {
     }
 
     fn hide(&mut self, restore: bool) {
+        self.show_gen = self.show_gen.wrapping_add(1);
+        self.pending_show = None;
+        self.transition_selection = None;
+        let restore = restore && self.transition.is_none() && !self.suspension.paused();
         let was_visible = {
             let mut core = self.shared.lock().unwrap();
             if !core.visible {
@@ -513,6 +561,13 @@ impl AppInner {
             self.hide(false);
             return;
         };
+        // Never activate a card from the previous Space during a transition.
+        let present = unsafe { ffi::display_bounds(self.display_id) }
+            .map(windows::display_window_ids).is_some_and(|ids| ids.contains(&item.id));
+        if self.suspension.paused() || !present {
+            self.hide(false);
+            return;
+        }
         self.activate_item(item);
     }
 
@@ -563,6 +618,10 @@ impl AppInner {
     /// (the frontmost query lags briefly and would otherwise be misread as an
     /// external switch).
     fn quick_switch(&mut self, mode: Mode) {
+        self.show_gen = self.show_gen.wrapping_add(1);
+        self.pending_show = None;
+        if self.suspension.paused() { return; }
+        if self.transition.is_some() || self.environment_check { self.collect_cache = None; }
         let focus = windows::focus_snapshot();
         let front_pid = focus.map(|f| f.pid);
         let app_scope = if mode == Mode::App {
@@ -582,7 +641,7 @@ impl AppInner {
                 && c.app_scope == app_scope
                 && c.at.elapsed() < COLLECT_CACHE_TTL
         });
-        let items = if cache_hit {
+        let mut items = if cache_hit {
             self.collect_cache.as_ref().unwrap().items.clone()
         } else {
             let dbounds = unsafe { ffi::display_bounds(display) };
@@ -602,6 +661,10 @@ impl AppInner {
             });
             items
         };
+        // Validate cached targets even if a workspace notification was delayed.
+        let current_ids = unsafe { ffi::display_bounds(display) }
+            .map(windows::display_window_ids).unwrap_or_default();
+        items.retain(|it| current_ids.contains(&it.id));
         if items.is_empty() {
             util::log("quick switch: no windows");
             return;
@@ -806,9 +869,11 @@ impl AppInner {
         // Hold the thumbnail read lock once for the whole loop instead of
         // acquiring/releasing it per item (N items = 1 lock, not N).
         let mut ns_ptrs: Vec<Option<*const c_void>> = Vec::with_capacity(items.len());
-        let thumbs = self.thumbs.read().unwrap();
+        let mut thumbs = self.thumbs.write().unwrap();
+        let now = Instant::now();
         for it in items {
-            let info = thumbs.get(&it.id).map(|th| (th.gen, th.image));
+            if let Some(th) = thumbs.get_mut(&it.id) { th.used = now; }
+            let info = thumbs.get(&it.id).filter(|th| th.pid == it.pid).map(|th| (th.gen, th.image));
             match info {
                 Some((gen, cg)) => {
                     let need = match self.thumb_ns.get(&it.id) {
@@ -826,6 +891,7 @@ impl AppInner {
                 None => ns_ptrs.push(None),
             }
         }
+        drop(thumbs);
 
         let img: Retained<NSImage> =
             unsafe { msg_send![NSImage::alloc(), initWithSize: NSSize::new(w, h)] };
@@ -852,7 +918,7 @@ impl AppInner {
             let _: () = msg_send![&path, fill];
 
             if items.is_empty() {
-                let t = util::ns_string("No windows here");
+                let t = util::ns_string(if self.transition.is_some() { "正在更新窗口…" } else { "No windows here" });
                 let font = NSFont::boldSystemFontOfSize(14.0);
                 let col = NSColor::colorWithCalibratedWhite_alpha(0.8, 1.0);
                 let attrs = dict2(&*font_key(), &*font, &*color_key(), &*col);
@@ -928,6 +994,17 @@ impl AppInner {
                             fraction: 1.0
                         ];
                     }
+                } else {
+                    let text = util::ns_string("预览暂不可用");
+                    let font = NSFont::systemFontOfSize(12.0);
+                    let color = NSColor::colorWithCalibratedWhite_alpha(0.7, 1.0);
+                    let attrs = dict2(&*font_key(), &*font, &*color_key(), &*color);
+                    let label: Retained<NSAttributedString> = msg_send![NSAttributedString::alloc(),
+                        initWithString: &*text, attributes: &*attrs];
+                    let size: NSSize = msg_send![&*label, size];
+                    let _: () = msg_send![&*label, drawAtPoint: NSPoint::new(
+                        r.thumb.x + (r.thumb.w - size.width) / 2.0,
+                        r.thumb.y + (r.thumb.h - size.height) / 2.0)];
                 }
 
                 if let Some(g) = NSGraphicsContext::currentContext() {
@@ -1101,27 +1178,39 @@ impl AppInner {
                 }
             }
         }
-        if visible {
-            // NOTE: the overlay's visibility is tied to the ⌘ key being held
-            // (the event tap hides it on release / explicit actions), so no
-            // lost-focus dismissal here.
-
-            // Desktop changed on the overlay's display: refresh the window
-            // set. (Per-display space SPI is unavailable on modern macOS, so
-            // we fingerprint the display's visible windows instead.) Throttled
-            // to FINGERPRINT_INTERVAL — a desktop switch doesn't need per-tick
-            // (150ms) re-enumeration of the full window list.
-            if self.display_id != 0 && self.last_fingerprint.elapsed() >= FINGERPRINT_INTERVAL {
+        if !self.suspension.paused() && (visible || self.environment_check || self.transition.is_some()) {
+            let interval = if self.transition.is_some() { std::time::Duration::from_millis(100) }
+                else { FINGERPRINT_INTERVAL };
+            if self.last_fingerprint.elapsed() >= interval {
                 self.last_fingerprint = Instant::now();
+                if self.display_id == 0 {
+                    self.display_id = windows::focus_snapshot().and_then(|f| f.display_id)
+                        .unwrap_or_else(|| unsafe { ffi::cursor_display() });
+                }
                 if let Some(b) = unsafe { ffi::display_bounds(self.display_id) } {
                     let ids = windows::display_window_ids(b);
-                    if ids != self.last_window_ids {
+                    self.environment_check = false;
+                    if ids != self.last_window_ids && self.transition.is_none() {
+                        self.begin_transition();
+                    }
+                    let settled = self.transition.as_mut().is_some_and(|t| t.observe(&ids, Instant::now()));
+                    if settled {
+                        self.transition = None;
                         self.last_window_ids = ids;
-                        self.collect_items();
-                        self.layout_items(None);
-                        self.thumb_dirty = false;
-                        self.redraw();
-                        return;
+                        if visible {
+                            if !self.collect_items() {
+                                self.begin_transition();
+                                return;
+                            }
+                            let selected = self.transition_selection.take();
+                            self.layout_items(selected);
+                            self.thumb_dirty = true;
+                        } else if let Some((mode, require)) = self.pending_show.take() {
+                            if !require || self.shared.lock().unwrap().cmd_held {
+                                self.show(mode, require);
+                            }
+                        }
+                        util::log("desktop window set settled");
                     }
                 }
             }
@@ -1133,31 +1222,85 @@ impl AppInner {
             self.thumb_dirty = false;
             self.redraw();
         }
-        // GC thumbnail caches that are no longer tracked, at most once a
-        // second (building the tracked set every tick is wasteful).
+        // Only NSImage wrappers belong to main. Pixel cache lifetime is
+        // managed by capture's TTL/byte-budget policy, independently of Space.
         if self.last_gc.elapsed() >= std::time::Duration::from_secs(1) {
             self.last_gc = Instant::now();
-            let tracked: HashSet<u32> = {
+            let (cached, displayed) = {
                 let core = self.shared.lock().unwrap();
-                core.tracked.iter().copied().collect()
+                let displayed: HashSet<_> = if core.visible {
+                    core.items.iter().map(|i| i.id).collect()
+                } else { HashSet::new() };
+                drop(core);
+                let cache = self.thumbs.read().unwrap();
+                (cache.keys().copied().collect::<HashSet<_>>(), displayed)
             };
-            {
-                let mut t = self.thumbs.write().unwrap();
-                t.retain(|id, th| {
-                    let keep = tracked.contains(id);
-                    if !keep {
-                        unsafe { ffi::cf_release(th.image.0) };
-                    }
-                    keep
-                });
-            }
             self.thumb_ns.retain(|id, (_, p)| {
-                let keep = tracked.contains(id);
-                if !keep {
-                    unsafe { ffi::cf_release(p.get() as *const c_void) };
-                }
+                let keep = cached.contains(id) && displayed.contains(id);
+                if !keep { unsafe { ffi::cf_release(p.get() as *const c_void) }; }
                 keep
             });
+        }
+    }
+
+    fn begin_transition(&mut self) {
+        self.show_gen = self.show_gen.wrapping_add(1);
+        self.collect_cache = None;
+        self.transition = Some(crate::lifecycle::StableSet::new(Instant::now()));
+        self.thumbs.write().unwrap().invalidate(self.suspension.paused());
+        {
+            let mut core = self.shared.lock().unwrap();
+            core.refresh_all = true;
+            if core.visible {
+                if self.transition_selection.is_none() {
+                    self.transition_selection = core.items.get(core.selection).map(|i| i.id);
+                }
+                // Keep panel geometry stable but remove cross-Space targets.
+                core.items.clear();
+                if let Some(layout) = &mut core.layout {
+                    layout.rows.clear();
+                    layout.rects.clear();
+                }
+                core.selection = 0;
+                core.hover = None;
+            }
+        }
+        self.redraw();
+    }
+
+    fn lifecycle(&mut self, event: crate::lifecycle::Event) {
+        util::log(&format!("workspace lifecycle: {event:?}"));
+        self.collect_cache = None;
+        if matches!(event, crate::lifecycle::Event::Space) {
+            // Notification is global. Check this display before changing its
+            // list; the capture scheduler resyncs all monitors independently.
+            self.environment_check = true;
+            self.thumbs.write().unwrap().invalidate(self.suspension.paused());
+            self.shared.lock().unwrap().refresh_all = true;
+            // Any collection in progress is untrusted, even in the same mode.
+            self.show_gen = self.show_gen.wrapping_add(1);
+            if self.pending_show.is_some() { self.begin_transition(); }
+            return;
+        }
+        if !self.suspension.update(event) { return; }
+        let paused = self.suspension.paused();
+        self.activation_gen = self.activation_gen.wrapping_add(1);
+        self.begin_transition();
+        if paused {
+            // Cancel this interaction rather than accidentally activating its
+            // selection on wake due to a delayed Command-release notification.
+            self.hide(false);
+            let mut core = self.shared.lock().unwrap();
+            core.quick_pending = false;
+            core.quick_show_dispatched = false;
+            core.cmd_held = false;
+            core.interaction_gen = core.interaction_gen.wrapping_add(1);
+        } else {
+            self.environment_check = true;
+            // Release cached AppKit representations; keep last good CGImages.
+            for (_, (_, p)) in self.thumb_ns.drain() {
+                unsafe { ffi::cf_release(p.get() as *const c_void) };
+            }
         }
     }
 
@@ -1632,5 +1775,20 @@ mod order_tests {
     fn toggle_target_none_for_single_window() {
         let items = vec![item(1)];
         assert_eq!(toggle_target(&items, 1, None), None);
+    }
+}
+
+fn accept_show(current: u64, result: u64, interaction: u64, result_interaction: u64) -> bool {
+    current == result && interaction == result_interaction
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::accept_show;
+    #[test]
+    fn obsolete_show_cannot_reappear_after_release_or_new_desktop() {
+        assert!(accept_show(4, 4, 2, 2));
+        assert!(!accept_show(5, 4, 2, 2));
+        assert!(!accept_show(4, 4, 3, 2));
     }
 }
