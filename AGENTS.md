@@ -151,6 +151,8 @@ hjkl / 方向键 / 鼠标 多种切换方式。
   AX raise/focus、App 激活回退。
 - `capture.rs` — 后台截图调度（启动预热 + 空闲时重同步 tracked）+ worker
   池 + `ThumbCache`。
+- `sck.rs` — macOS 14+ `ScreenCaptureKit`（`SCScreenshotManager`）单窗截图
+  封装与 `SCWindow` 缓存（旧系统自动回退 `CGWindowListCreateImage`）。
 - `lifecycle.rs` — 主线程注册 Workspace 通知，回调仅派发 Rust 命令；
   独立暂停原因、窗口集合 250ms 去抖。ShowReady 同时校验唤出代次和
   ⌘ 交互代次；过渡期间保持面板尺寸但清除旧桌面的可激活条目。

@@ -81,11 +81,21 @@ cargo build --release
 
 图标源文件在 `assets/icon.png`（替换后重新打包即可）。
 
+### 避免每次更新重新授权（固定证书签名）
+
+默认的 ad-hoc 签名会绑定二进制哈希（`cdhash`），重新编译后 macOS 会要求重新勾选辅助功能与屏幕录制权限。配置一张本机固定的代码签名证书即可在后续更新时复用授权：
+
+1. 打开「钥匙串访问」→ 菜单栏「证书助理 → 创建证书…」，创建一张**自签名根证书（Self Signed Root）**、证书类型为**代码签名（Code Signing）**的证书（保存在「登录」钥匙串；如未生效，双击证书在「信任」中将「代码签名」设为「始终信任」）。
+2. 查询该证书的 40 位 SHA-1 并写入 `~/.zshrc`：
+   ```bash
+   security find-identity -v -p codesigning
+   export WINFLOW_SIGN_IDENTITY='<你的40位SHA-1>'
+   ```
+3. 之后直接执行 `./package.sh --install --open`（会自动使用 `WINFLOW_SIGN_IDENTITY` 签名）。从 ad-hoc 首次切换为证书签名时需重新授权一次（建议先移除权限列表中的旧 `winflow` 条目再重新勾选），后续覆盖更新通常不再需要重复授权。
+
 开发调试：
 
-反复构建测试推荐使用 `./dev.sh test` 和 `./dev.sh run`。固定证书签名、首次授权、
-独立开发应用和桌面/休眠回归流程见 [开发测试指南](docs/testing.md)。
-ad-hoc 签名无法可靠保证修改二进制后继续复用权限。
+反复构建测试推荐使用 `./dev.sh test` 和 `./dev.sh run`。完整证书校验、独立开发应用（`~/Applications/winflow-dev.app`）和桌面/休眠回归流程见 [开发测试指南](docs/testing.md)。
 
 ```bash
 ./target/release/winflow --show               # 2 秒后弹一次切换器
@@ -138,7 +148,7 @@ WINFLOW_RENDER_OUT=/tmp/out.png ./target/release/winflow --show  # 导出合成�
   `Core`，再向主线程投递命令。
 - 主线程合成整块网格为一张 NSImage（bottom-left 坐标），塞进无边框透明
   NSWindow（级别 101，可加入所有 Space）。
-- 后台线程按间隔抓取窗口图（`CGWindowListCreateImage` + 立即缩放），缓存按
+- 后台线程按间隔抓取窗口图（macOS 14+ 使用 `ScreenCaptureKit` / `SCScreenshotManager`，旧系统回退 `CGWindowListCreateImage`，抓取后立即缩放），缓存按
   窗口 id 存储，主线程按 gen 失效重建 NSImage。
 - 切换激活：AX 置前 + 设焦点窗口，失败则回退 App 激活
   （`activateWithOptions(.ActivateAllWindows)`）。

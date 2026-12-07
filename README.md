@@ -53,12 +53,24 @@ After the first run, grant winflow **Accessibility** and **Screen Recording** pe
 
 The icon source lives in `assets/icon.png` — replace it and re-package.
 
+### Avoid Re-Granting Permissions on Updates (Stable Code-Signing Certificate)
+
+Default ad-hoc signing binds permissions to the binary hash (`cdhash`), so macOS prompts for Accessibility and Screen Recording permissions again after each rebuild. Signing with a fixed local certificate lets macOS reuse permissions across updates:
+
+1. Open **Keychain Access** → menu bar **Certificate Assistant → Create a Certificate…**, and create a **Self Signed Root** certificate with type **Code Signing** in the **login** keychain (if it does not show up in step 2, double-click the certificate and set **Code Signing** to **Always Trust** under Trust).
+2. Find the 40-character SHA-1 identity and persist it in `~/.zshrc`:
+   ```bash
+   security find-identity -v -p codesigning
+   export WINFLOW_SIGN_IDENTITY='<your-40-char-SHA-1>'
+   ```
+3. Re-package and install with `./package.sh --install --open` (`package.sh` picks up `WINFLOW_SIGN_IDENTITY` automatically). The first switch from ad-hoc to certificate signing requires granting permissions once (remove the old `winflow` entry from Privacy & Security before re-enabling); subsequent rebuilds with the same certificate reuse those permissions.
+
 Development / debugging:
 
 For repeated builds with a stable signing identity, use `./dev.sh test` and
-`./dev.sh run`. See [the development testing guide](docs/testing.md) for the
-one-time certificate setup, permission reuse, and desktop/sleep regression checks.
-Ad-hoc signing does not reliably preserve permissions across changed binaries.
+`./dev.sh run`. See [the development testing guide](docs/testing.md) for
+signature verification, the isolated dev app (`~/Applications/winflow-dev.app`),
+and desktop/sleep regression checks.
 
 Event-tap startup, recovery, slow callbacks, and failures are recorded in `~/Library/Logs/winflow.log` (`WINFLOW_LOG_FILE` overrides the path). Logging uses a bounded queue and background writes; files rotate at 1 MiB with one previous file retained. Disabled taps are automatically re-enabled and modifier state is reconciled; a 500 ms watchdog checks for missed notifications.
 
@@ -107,7 +119,7 @@ Clicking "OK" writes the settings to `~/Library/Application Support/winflow/sett
 
 - A global `CGEventTap` (HID layer) intercepts `⌘Tab` / ````⌘ ` ```` and the navigation keys, mutating only the shared `Core` state and dispatching commands to the main thread.
 - The main thread composes the whole grid into a single NSImage (bottom-left coordinates) inside a borderless, transparent NSWindow (level 101, joinable on all Spaces).
-- Background threads grab window images on a schedule (`CGWindowListCreateImage` + immediate downscale), cached by window id; the main thread rebuilds the NSImage on generation invalidation, so a cached thumbnail makes the first summon instant.
+- Background threads grab window images on a schedule (`ScreenCaptureKit` / `SCScreenshotManager` on macOS 14+, falling back to `CGWindowListCreateImage` on older macOS, with immediate downscaling), cached by window id; the main thread rebuilds the NSImage on generation invalidation, so a cached thumbnail makes the first summon instant.
 - Activation: AX raise + focus the target window, falling back to app activation (`activateWithOptions(.ActivateAllWindows)`).
 
 Detailed design constraints and engineering conventions: [AGENTS.md](AGENTS.md).

@@ -690,6 +690,26 @@ pub unsafe fn cg_image_size(img: CGImageRef) -> (usize, usize) {
     (CGImageGetWidth(img), CGImageGetHeight(img))
 }
 
+/// Compute aspect-preserving downscaled pixel dimensions bounded by both
+/// `target_h_px`, width cap (4096px), and pixel-byte budget `max_bytes`.
+pub fn scaled_dimensions(
+    sw: usize,
+    sh: usize,
+    target_h_px: usize,
+    max_bytes: usize,
+) -> Option<(usize, usize)> {
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    // Bound unusually wide windows before allocating; preserve aspect ratio.
+    let scale = (target_h_px.max(1) as f64 / sh as f64)
+        .min(4096.0 / sw as f64)
+        .min((max_bytes as f64 / (sw as f64 * sh as f64 * 4.0)).sqrt());
+    let tw = (sw as f64 * scale).floor().max(1.0) as usize;
+    let th = (sh as f64 * scale).floor().max(1.0) as usize;
+    Some((tw, th))
+}
+
 /// Capture a single window and downscale it to a thumbnail of height
 /// `target_h_px` pixels (returns +1 CGImage, or NULL on failure, plus whether
 /// the image is almost black). Darkness is a retry hint, never proof of failure.
@@ -698,6 +718,12 @@ pub unsafe fn capture_window_image(id: CGWindowID, target_h_px: usize) -> (CGIma
 }
 
 pub unsafe fn capture_window_image_budget(id: CGWindowID, target_h_px: usize, max_bytes: usize) -> (CGImageRef, bool) {
+    crate::sck::capture_window_image_budget(id, 0, target_h_px, max_bytes)
+}
+
+/// Legacy CoreGraphics single-window capture, used only as a fallback on
+/// macOS versions prior to 14.0 where `SCScreenshotManager` is unavailable.
+pub unsafe fn capture_window_image_cg_budget(id: CGWindowID, target_h_px: usize, max_bytes: usize) -> (CGImageRef, bool) {
     let img = CGWindowListCreateImage(
         CGRect::null(),
         KCG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
@@ -717,14 +743,9 @@ pub unsafe fn capture_window_image_budget(id: CGWindowID, target_h_px: usize, ma
 pub unsafe fn thumbnail_from_image(img: CGImageRef, target_h_px: usize, max_bytes: usize) -> (CGImageRef, bool) {
     if img.is_null() { return (std::ptr::null(), false); }
     let (sw, sh) = cg_image_size(img);
-    if sw == 0 || sh == 0 {
+    let Some((tw, th)) = scaled_dimensions(sw, sh, target_h_px, max_bytes) else {
         return (std::ptr::null(), false);
-    }
-    // Bound unusually wide windows before allocating; preserve aspect ratio.
-    let scale = (target_h_px.max(1) as f64 / sh as f64).min(4096.0 / sw as f64)
-        .min((max_bytes as f64 / (sw as f64 * sh as f64 * 4.0)).sqrt());
-    let tw = (sw as f64 * scale).floor().max(1.0) as usize;
-    let th = (sh as f64 * scale).floor().max(1.0) as usize;
+    };
     let space = CGColorSpaceCreateDeviceRGB();
     let ctx = CGBitmapContextCreate(
         std::ptr::null_mut(),
