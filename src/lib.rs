@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod menubar;
 pub mod overlay;
 pub mod permissions;
+pub mod sck;
 pub mod state;
 pub mod util;
 pub mod windows;

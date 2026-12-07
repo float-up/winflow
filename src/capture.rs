@@ -140,7 +140,7 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct Job { id: u32, pid: i32, epoch: u64, height: usize, budget: usize }
-struct ResultFrame { job: Job, image: Option<Thumb>, fallback: Option<Thumb>, dark: bool, elapsed: Duration }
+struct ResultFrame { job: Job, image: Option<Thumb>, fallback: Option<Thumb>, size: (usize, usize), dark: bool, elapsed: Duration }
 
 #[derive(Clone, Copy)]
 struct Retry { failures: u32, at: Instant }
@@ -185,12 +185,13 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
             let Ok(job) = rx.lock().unwrap().recv() else { return };
             let started = Instant::now();
             let valid = cache.read().unwrap().accepts(job.epoch);
-            let (raw, dark) = if valid { unsafe { ffi::capture_window_image_budget(job.id, job.height, job.budget) } }
-                else { (std::ptr::null(), false) };
-            let image = if raw.is_null() { None } else {
+            let (raw, dark) = if valid {
+                unsafe { crate::sck::capture_window_image_budget(job.id, job.epoch, job.height, job.budget) }
+            } else { (std::ptr::null(), false) };
+            let (image, size) = if raw.is_null() { (None, (0, 0)) } else {
                 let (w, h) = unsafe { ffi::cg_image_size(raw) };
-                Some(Thumb { image: ffi::CgImage(raw), at: Instant::now(), used: Instant::now(),
-                    gen: GEN.fetch_add(1, Ordering::Relaxed) + 1, epoch: job.epoch, bytes: w * h * 4, pid: job.pid, resolution: job.height })
+                (Some(Thumb { image: ffi::CgImage(raw), at: Instant::now(), used: Instant::now(),
+                    gen: GEN.fetch_add(1, Ordering::Relaxed) + 1, epoch: job.epoch, bytes: w * h * 4, pid: job.pid, resolution: job.height }), (w, h))
             };
             let fallback = image.as_ref().and_then(|th| {
                 let (raw, _) = unsafe { ffi::thumbnail_from_image(th.image.0, FALLBACK_HEIGHT, FALLBACK_IMAGE_BYTES) };
@@ -200,7 +201,7 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                     gen: GEN.fetch_add(1,Ordering::Relaxed)+1, epoch: th.epoch,
                     bytes:w*h*4, pid:th.pid, resolution:h })
             });
-            if done.send(ResultFrame { job, image, fallback, dark, elapsed: started.elapsed() }).is_err() { return; }
+            if done.send(ResultFrame { job, image, fallback, size, dark, elapsed: started.elapsed() }).is_err() { return; }
             wake();
         });
     }
@@ -262,7 +263,8 @@ pub fn start(cfg: crate::config::Config, shared: Arc<Mutex<Core>>,
                     // Confirm a new/recovered frame once after surfaces settle.
                     let delay = if recovery { Duration::from_millis(250) } else { interval };
                     retries.insert(result.job.id, Retry { failures: 0, at: now + delay });
-                    util::log(&format!("capture ok id={} epoch={epoch} ms={}", result.job.id, result.elapsed.as_millis()));
+                    util::log(&format!("capture ok id={} epoch={epoch} ms={} size={}x{}",
+                        result.job.id, result.elapsed.as_millis(), result.size.0, result.size.1));
                     crate::state::dispatch_main(MainCmd::ThumbUpdated(result.job.id));
                 } else {
                     let retry = Retry::failed(retries.get(&result.job.id).copied(), now);
